@@ -668,6 +668,7 @@ async def prepare_purchase_draft(params, context):
     supplier = params.get('supplier_query')
     lines = params.get('lines')
     payment_term_query = params.get('payment_term_query')
+    currency_query = params.get('currency_query')
     header_values = {}
     for field in ('partner_ref', 'notes'):
         if params.get(field):
@@ -687,16 +688,37 @@ async def prepare_purchase_draft(params, context):
         return ['Hãy cung cấp tên hoặc mã sản phẩm trên Odoo.']
 
     # Empty start ("tạo đơn mua mới") -> open local draft and guide user clearly
-    if mode == 'start' and supplier is None and not lines and not choose_first and not header_values and not payment_term_query:
+    pending_product_query = str(params.get('pending_product_query') or '').strip() or None
+    revise_qty = params.get('revise_quantity')
+    revise_price = params.get('revise_price')
+    if (
+        mode == 'start'
+        and supplier is None
+        and not lines
+        and not pending_product_query
+        and not choose_first
+        and not header_values
+        and not payment_term_query
+    ):
         draft = {'draft_type': 'business', 'business_action': 'business.purchases.create', 'business_data': data, 'draft_id': None, 'version': 1, 'updated_at': time.time()}
         store.set_active_draft(context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft, database=context.database)
         return ['Để tạo RFQ mua hàng, bạn vui lòng cung cấp:\n• Nhà cung cấp\n• Sản phẩm và số lượng (có thể kèm đơn giá, ngày nhận dự kiến, điều khoản thanh toán hoặc ghi chú)\nChưa thay đổi Odoo.']
+
+    if mode == 'update' and (revise_qty is not None or revise_price is not None) and saved.get('lines') and not lines:
+        revised = copy.deepcopy(saved['lines'])
+        if revise_qty is not None and float(revise_qty) > 0:
+            revised[-1]['quantity'] = float(revise_qty)
+        if revise_price is not None and float(revise_price) >= 0:
+            revised[-1]['price_unit'] = float(revise_price)
+        data['lines'] = revised
 
     jobs = []
     if supplier or (choose_first and not saved.get('values', {}).get('partner_id')):
         jobs.append(('supplier', _resolve_purchase_lookup(context, 'suppliers', supplier or '', 'nhà cung cấp', company=company, choose_first=choose_first)))
     if payment_term_query:
         jobs.append(('payment_term', _resolve_payment_term(context, payment_term_query, company=company)))
+    if currency_query:
+        jobs.append(('currency', _resolve_purchase_lookup(context, 'currencies', currency_query, 'tiền tệ', company=company)))
     for index, line in enumerate(lines or []):
         query = line.get('product_query', '').strip()
         jobs.append((index, _resolve_purchase_lookup(context, 'purchase_products', query, 'sản phẩm', company=company, choose_first=choose_first)))
@@ -706,6 +728,8 @@ async def prepare_purchase_draft(params, context):
         header_values['partner_id'] = results['supplier'][0]
     if 'payment_term' in results and results['payment_term'][0] is not None:
         header_values['payment_term_id'] = results['payment_term'][0]
+    if 'currency' in results and results['currency'][0] is not None:
+        header_values['currency_id'] = results['currency'][0]
     if header_values:
         data['values'] = header_values
     if lines is not None and all(results[i][0] is not None for i in range(len(lines))):
@@ -754,10 +778,25 @@ async def prepare_purchase_draft(params, context):
         merged_payload['values'] = {**merged_payload.get('values', {}), **data['values']}
     if data.get('lines'):
         merged_payload['lines'] = data['lines']
-    has_required = bool((merged_payload.get('values') or {}).get('partner_id')) and bool(merged_payload.get('lines'))
-    opt_done = (current.get('optional_fields') or {}).get('stage') == 'done'
-    if has_required and not opt_done and not choose_first:
-        return await purchase_optional.open_menu(context, current if mode == 'update' else {}, merged_payload)
+    if pending_product_query and not merged_payload.get('lines'):
+        draft = {
+            'draft_type': 'business',
+            'business_action': 'business.purchases.create',
+            'business_data': merged_payload,
+            'pending_product_query': pending_product_query,
+            'draft_id': current.get('draft_id') if mode == 'update' else None,
+            'version': 1,
+            'updated_at': time.time(),
+        }
+        store.set_active_draft(
+            context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft,
+            database=context.database,
+            expected_version=current.get('version') if mode == 'update' else None,
+            expected_draft_id=current.get('draft_id') if mode == 'update' else None,
+        )
+        missing_sup = not bool((merged_payload.get('values') or {}).get('partner_id'))
+        extra_sup = ' và tên nhà cung cấp' if missing_sup else ''
+        return [f'Đã ghi nhận sản phẩm «{pending_product_query}». Bạn muốn đặt số lượng bao nhiêu{extra_sup}?\nChưa thay đổi Odoo.']
     return await read('business.draft', {'action': mode, 'business_action': 'business.purchases.create', 'data': data}, context)
 
 
@@ -901,11 +940,18 @@ async def prepare_stock_draft(params, context):
         return ['Hãy cung cấp tên/mã sản phẩm và số lượng lớn hơn 0 cho từng dòng phiếu kho.']
 
     op_label = {'outgoing': 'phiếu giao hàng', 'incoming': 'phiếu nhập kho', 'internal': 'phiếu chuyển kho'}.get(op_type, 'phiếu kho')
-    if mode == 'start' and not partner_query and not lines:
+    pending_product_query = str(params.get('pending_product_query') or '').strip() or None
+    revise_qty = params.get('revise_quantity')
+    if mode == 'start' and not partner_query and not lines and not pending_product_query:
         draft_data = {**data, 'values': header_values}
         draft = {'draft_type': 'business', 'business_action': 'business.stock.create', 'business_data': draft_data, 'draft_id': None, 'version': 1, 'updated_at': time.time()}
         store.set_active_draft(context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft, database=context.database)
         return [f'Để tạo {op_label}, bạn vui lòng cung cấp:\n• Đối tác (khách hàng / nhà cung cấp)\n• Sản phẩm và số lượng (có thể kèm ngày giao dự kiến, chứng từ gốc hoặc ghi chú)\nChưa thay đổi Odoo.']
+
+    if mode == 'update' and revise_qty is not None and float(revise_qty) > 0 and saved.get('lines') and not lines:
+        revised = copy.deepcopy(saved['lines'])
+        revised[-1]['quantity'] = float(revise_qty)
+        data['lines'] = revised
 
     jobs = []
     if partner_query:
@@ -944,6 +990,28 @@ async def prepare_stock_draft(params, context):
         if len(messages) == 1 and isinstance(messages[0], OptionButtonsMessage):
             return [messages[0]]
         return ['\n'.join(messages)]
+    if pending_product_query and not data.get('lines') and not saved.get('lines'):
+        merged = copy.deepcopy(saved) if mode == 'update' else {}
+        if data.get('company_id'):
+            merged['company_id'] = data['company_id']
+        if data.get('values'):
+            merged['values'] = {**merged.get('values', {}), **data['values']}
+        draft = {
+            'draft_type': 'business',
+            'business_action': 'business.stock.create',
+            'business_data': merged,
+            'pending_product_query': pending_product_query,
+            'draft_id': current.get('draft_id') if mode == 'update' else None,
+            'version': 1,
+            'updated_at': time.time(),
+        }
+        store.set_active_draft(
+            context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft,
+            database=context.database,
+            expected_version=current.get('version') if mode == 'update' else None,
+            expected_draft_id=current.get('draft_id') if mode == 'update' else None,
+        )
+        return [f'Đã ghi nhận sản phẩm «{pending_product_query}» cho {op_label}. Bạn muốn nhập số lượng bao nhiêu?\nChưa thay đổi Odoo.']
     return await read('business.draft', {'action': mode, 'business_action': 'business.stock.create', 'data': data}, context)
 
 
@@ -953,7 +1021,29 @@ def invalidate(context, draft):
             telegram_binding_id=context.telegram_binding_id or 'default', draft_id=draft['draft_id'])
 
 
-def preview_text(preview):
+_PURCHASE_CREATE_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ('partner_id', 'Nhà cung cấp', '(chưa điền)'),
+    ('partner_ref', 'Mã nhà cung cấp', '(chưa điền)'),
+    ('currency_id', 'Tiền tệ', '(mặc định Odoo)'),
+    ('date_order', 'Hạn đặt hàng', '(mặc định Odoo)'),
+    ('date_planned', 'Ngày nhận hàng dự kiến', '(chưa điền)'),
+    ('picking_type_id', 'Giao hàng đến', '(mặc định Odoo)'),
+    ('payment_term_id', 'Điều khoản thanh toán', '(chưa điền)'),
+    ('notes', 'Ghi chú', '(chưa điền)'),
+)
+
+_STOCK_CREATE_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ('picking_type_id', 'Loại phiếu kho', '(mặc định Odoo)'),
+    ('partner_id', 'Đối tác', '(chưa điền)'),
+    ('location_id', 'Vị trí nguồn', '(mặc định Odoo)'),
+    ('location_dest_id', 'Vị trí đích', '(mặc định Odoo)'),
+    ('scheduled_date', 'Ngày dự kiến', '(mặc định Odoo)'),
+    ('origin', 'Chứng từ gốc', '(chưa điền)'),
+    ('note', 'Ghi chú', '(chưa điền)'),
+)
+
+
+def preview_text(preview, *, business_action: str | None = None):
     lines = [str(preview.get('title', 'Xem trước thao tác Odoo'))]
     if preview.get('company_name'):
         lines.append('Công ty: ' + str(preview['company_name']))
@@ -977,7 +1067,37 @@ def preview_text(preview):
         product = item.get('product_id') or []
         name = product[1] if isinstance(product, list) and len(product) > 1 else item.get('name', '')
         lines.append(f"{index}. {name}; Số lượng: {item.get('product_uom_qty', '')}; Đơn giá: {item.get('price_unit', '')}; Chiết khấu: {item.get('discount', '')}")
-    if isinstance(changes, list):
+    checklist_spec = (
+        _PURCHASE_CREATE_FIELDS if business_action == 'business.purchases.create'
+        else _STOCK_CREATE_FIELDS if business_action == 'business.stock.create'
+        else None
+    )
+    if checklist_spec and isinstance(changes, list):
+        by_field = {c.get('field'): c for c in changes if isinstance(c, dict) and c.get('field')}
+        line_date_planned = None
+        if business_action == 'business.purchases.create' and isinstance(preview.get('lines'), list):
+            for it in preview['lines']:
+                if isinstance(it, dict) and it.get('date_planned'):
+                    line_date_planned = str(it['date_planned'])[:10]
+                    break
+        shown: set[str] = {'company_id'}
+        for fname, flabel, placeholder in checklist_spec:
+            shown.add(fname)
+            chg = by_field.get(fname)
+            val = chg.get('after') if chg is not None else None
+            if val in (None, '', False) and fname == 'date_planned' and line_date_planned:
+                val = line_date_planned
+            display = str(val).strip() if val not in (None, '', False) else placeholder
+            lines.append(f"- {flabel}: {display}")
+        for chg in changes:
+            fname = chg.get('field')
+            if not fname or fname in shown:
+                continue
+            label = chg.get('label') or fname
+            after = chg.get('after')
+            if after not in (None, '', False):
+                lines.append(f"- {label}: {after}")
+    elif isinstance(changes, list):
         for change in changes:
             if change.get('field') == 'company_id':
                 continue
@@ -990,29 +1110,37 @@ def preview_text(preview):
                 lines.append(f"{label}: {before} → {after}")
     elif changes:
         lines.append('Thay đổi: ' + json.dumps(changes, ensure_ascii=False, default=str))
-    for key, label in {'affected_variant_ids': 'Biến thể cùng bị ảnh hưởng', 'lines': 'Dòng hàng', 'recipients': 'Người nhận', 'subject': 'Tiêu đề', 'body': 'Nội dung', 'attachments': 'File đính kèm', 'activity_type': 'Loại hoạt động', 'summary': 'Tóm tắt', 'date_deadline': 'Ngày đến hạn', 'start': 'Bắt đầu', 'stop': 'Kết thúc', 'assignee': 'Phân công cho', 'attendees': 'Người tham dự', 'execution_lines': 'Số lượng thực hiện', 'backorder': 'Phần còn lại', 'return_lines': 'Dòng trả hàng', 'destination': 'Vị trí đích', 'before_quantity': 'Tồn trước', 'counted_quantity': 'Số kiểm kê', 'difference': 'Chênh lệch', 'conversion': 'Chuyển đổi CRM', 'lost_reason': 'Lý do thua', 'feedback': 'Kết quả hoạt động', 'notice': 'Lưu ý'}.items():
+    for key, label in {'affected_variant_ids': 'Biến thể cùng bị ảnh hưởng', 'lines': 'Sản phẩm & số lượng', 'recipients': 'Người nhận', 'subject': 'Tiêu đề', 'body': 'Nội dung', 'attachments': 'File đính kèm', 'activity_type': 'Loại hoạt động', 'summary': 'Tóm tắt', 'date_deadline': 'Ngày đến hạn', 'start': 'Bắt đầu', 'stop': 'Kết thúc', 'assignee': 'Phân công cho', 'attendees': 'Người tham dự', 'execution_lines': 'Số lượng thực hiện', 'backorder': 'Phần còn lại', 'return_lines': 'Dòng trả hàng', 'destination': 'Vị trí đích', 'before_quantity': 'Tồn trước', 'counted_quantity': 'Số kiểm kê', 'difference': 'Chênh lệch', 'conversion': 'Chuyển đổi CRM', 'lost_reason': 'Lý do thua', 'feedback': 'Kết quả hoạt động', 'notice': 'Lưu ý'}.items():
         if key in preview and preview[key] is not None:
             value = preview[key]
             if key == 'lines' and isinstance(value, list) and all(isinstance(item, dict) for item in value):
                 lines.append(label + ':')
                 for idx, item in enumerate(value, 1):
                     if item.get('remove_line_id'):
-                        lines.append(f"  {idx}. Xóa dòng ID {item['remove_line_id']}")
+                        lines.append(f"- Xóa dòng ID {item['remove_line_id']}")
                         continue
                     prod_name = item.get('product') or item.get('name') or f"SP #{item.get('product_id', '')}"
-                    qty = item.get('quantity', '')
+                    raw_qty = item.get('quantity', '')
+                    if isinstance(raw_qty, float) and raw_qty.is_integer():
+                        qty_str = str(int(raw_qty))
+                    else:
+                        qty_str = str(raw_qty)
                     unit = f" {item['unit']}" if item.get('unit') else ''
-                    parts = [f"SL: {qty}{unit}"]
+                    extras: list[str] = []
                     if item.get('price_unit') is not None:
                         try:
-                            parts.append(f"Đơn giá: {float(item['price_unit']):,.0f}")
+                            extras.append(f"Đơn giá: {float(item['price_unit']):,.0f}")
                         except (TypeError, ValueError):
-                            parts.append(f"Đơn giá: {item['price_unit']}")
+                            extras.append(f"Đơn giá: {item['price_unit']}")
                     if isinstance(item.get('taxes'), list):
-                        parts.append("Thuế: " + (", ".join(str(t) for t in item['taxes']) if item['taxes'] else "Không thuế"))
-                    if item.get('date_planned'):
-                        parts.append(f"Ngày nhận: {str(item['date_planned'])[:10]}")
-                    lines.append(f"  {idx}. {prod_name} — " + " · ".join(parts))
+                        extras.append("Thuế: " + (", ".join(str(t) for t in item['taxes']) if item['taxes'] else "Không thuế"))
+                    extra_suffix = f" ({' · '.join(extras)})" if extras else ""
+                    lines.append(f"- {prod_name} - {qty_str}{unit}{extra_suffix}")
+                # If not rendered via checklist_spec (e.g., update preview), show Ngày nhận on its own line
+                if not checklist_spec:
+                    line_dates = [str(it['date_planned'])[:10] for it in value if isinstance(it, dict) and it.get('date_planned')]
+                    if line_dates:
+                        lines.append(f"- Ngày nhận hàng dự kiến: {', '.join(dict.fromkeys(line_dates))}")
             elif key == 'recipients' and isinstance(value, list) and all(isinstance(item, dict) for item in value):
                 formatted_rec = ", ".join(
                     f"{item.get('name', '')} <{item.get('email', '')}>".strip() if item.get('email') else str(item.get('name', ''))
@@ -1030,6 +1158,8 @@ def preview_text(preview):
                 lines.append(f"{label}: {bo_label}")
             else:
                 lines.append(label + ': ' + (json.dumps(value, ensure_ascii=False, default=str) if isinstance(value, (dict, list)) else str(value)))
+    if checklist_spec:
+        lines.append('\nNếu cần bổ sung hoặc sửa trường nào còn trống, bạn chỉ cần nhắn trực tiếp; nếu đã đủ, bấm Xác nhận bên dưới.')
     return '\n'.join(lines)
 
 
@@ -1060,7 +1190,7 @@ async def prepare(context):
         return ['\n'.join(lines) + '\nChưa thay đổi Odoo.']
     if response.get('status') != 'ready' or not response.get('prepared_id'):
         return format_result(response)
-    text = preview_text(response['preview'])
+    text = preview_text(response['preview'], business_action=draft.get('business_action'))
     if len(text) > 18000:
         return ['Bản xem trước quá dài để kiểm tra đầy đủ trong chat; hãy giảm số dòng. Chưa tạo xác nhận.']
     # Invalidate older approvals even if the same draft was previewed twice.

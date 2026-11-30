@@ -629,9 +629,9 @@ async def test_exact_references_and_quantity_return_one_confirmation(quote_runti
                                         'validity_date': '2026-12-03', 'payment_term_id': 19}, context)
     assert 'bảng giá' in messages[0]
     messages = await collector.collect({'pricelist_query': 'Bảng giá'}, context)
-    assert 'Đã đủ thông tin bắt buộc' in messages[0]
-    preview = (await quote_optional.handle('0', context, workflow.session(context)))[0]
+    preview = messages[0]
     assert 'Customer' in preview and 'Product' in preview
+    assert '- Tham chiếu khách hàng: (chưa điền)' in preview
     saved = confirmations.get_confirmation(preview.confirmation_id)
     assert json.loads(saved['arguments_json']) == {'partner_id': 11, 'pricelist_id': 33,
         'validity_date': '2026-12-03', 'payment_term_id': 19, 'lines': [{'product_id': 22, 'quantity': 2}]}
@@ -654,9 +654,7 @@ async def test_confirmed_quote_resumes_only_for_missing_fields(quote_runtime, mo
                              'validity_date': '2026-12-03', 'payment_term_id': 19}, context)
     await collector.collect({'selected_id': 11}, context)
     await collector.collect({'selected_id': 22}, context)
-    menu = (await collector.collect({'pricelist_query': 'Bảng giá'}, context))[0]
-    assert 'Đã đủ thông tin bắt buộc' in menu
-    preview = (await quote_optional.handle('0', context, workflow.session(context)))[0]
+    preview = (await collector.collect({'pricelist_query': 'Bảng giá'}, context))[0]
     cid = preview.confirmation_id
     assert confirmations.claim_and_validate(cid, 1, 7, 'fixture-binding')[0]
     remote = {'status': 'failed', 'result': {'missing_fields': ['custom_fields.x_reference'],
@@ -1034,7 +1032,7 @@ async def test_optional_menu_seven_twelve_and_skip_preserve_required_facts(quote
                 'options': [{'value': '3 tháng', 'label': '3 tháng'},
                             {'value': '12 tháng', 'label': '12 tháng'}] if params['field'] == 'x_studio_thoi_gian_bao_tri' else []}
     monkeypatch.setattr(quote_optional, 'request', optional_rpc)
-    menu = (await workflow.prepare(context))[0]
+    menu = await quote_optional.ensure(context, workflow.session(context)['active_draft'])
     assert all(f'{number}.' in menu for number in range(1, 20))
     assert confirmations.latest_draft_confirmation(user_id=1, chat_id=7,
         telegram_binding_id='fixture-binding', draft_id='quote_optional_fixture') is None
@@ -1057,7 +1055,7 @@ async def test_optional_menu_seven_twelve_and_skip_preserve_required_facts(quote
 async def test_optional_skip_all_and_invalid_menu_do_not_set_defaults(quote_runtime):
     context, _, _ = quote_runtime
     _complete_optional_fixture(context)
-    await workflow.prepare(context)
+    await quote_optional.ensure(context, workflow.session(context)['active_draft'])
     assert '1 đến 19' in (await quote_optional.handle('20', context, workflow.session(context)))[0]
     assert 'trùng' in (await quote_optional.handle('7, 7', context, workflow.session(context)))[0]
     preview = (await quote_optional.handle('Bỏ qua', context, workflow.session(context)))[0]
@@ -1077,7 +1075,7 @@ async def test_optional_relation_candidate_and_false_boolean(quote_runtime, monk
         return {'items': [{'id': 31, 'display_name': 'Miền Bắc'},
                           {'id': 52, 'display_name': 'Miền Nam'}], 'exact_match_unique': False}
     monkeypatch.setattr(quote_optional, 'request', optional_rpc)
-    await workflow.prepare(context)
+    await quote_optional.ensure(context, workflow.session(context)['active_draft'])
     assert 'Bộ phận sales' in (await quote_optional.handle('2, 3', context, workflow.session(context)))[0]
     assert 'Miền Nam' in (await quote_optional.handle('Miền', context, workflow.session(context)))[0]
     assert 'Chữ ký online' in (await quote_optional.handle('2', context, workflow.session(context)))[0]
@@ -1095,7 +1093,7 @@ async def test_optional_skip_one_add_more_and_keep_explicit_false(quote_runtime,
         return {'available': True, 'type': 'boolean' if params['field'] in
                 ('require_signature', 'require_payment') else 'char', 'options': []}
     monkeypatch.setattr(quote_optional, 'request', optional_rpc)
-    await workflow.prepare(context)
+    await quote_optional.ensure(context, workflow.session(context)['active_draft'])
     await quote_optional.handle('3, 4', context, workflow.session(context))
     assert 'Thanh toán online' in (await quote_optional.handle('Bỏ qua', context, workflow.session(context)))[0]
     assert 'Thêm mục khác' in (await quote_optional.handle('Không', context, workflow.session(context)))[0]
@@ -1117,7 +1115,7 @@ async def test_online_signature_and_payment_can_both_be_enabled(quote_runtime, m
         assert path == 'quotations/optional-metadata'
         return {'available': True, 'type': 'boolean', 'options': []}
     monkeypatch.setattr(quote_optional, 'request', optional_rpc)
-    await workflow.prepare(context)
+    await quote_optional.ensure(context, workflow.session(context)['active_draft'])
     await quote_optional.handle('3, 4', context, workflow.session(context))
     await quote_optional.handle('Có', context, workflow.session(context))
     await quote_optional.handle('Có', context, workflow.session(context))
@@ -1169,10 +1167,7 @@ async def test_pricelist_full_name_resolves_verified_odoo_row_and_preserves_fact
     assert draft['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 2}]
     assert draft['quotation_data']['validity_date'] == '2026-12-20'
     assert draft['quotation_data']['payment_term_id'] == 19
-    assert 'Đã đủ thông tin bắt buộc' in reply[0]
-    assert confirmations.latest_draft_confirmation(user_id=1, chat_id=7,
-        telegram_binding_id='fixture-binding', draft_id=draft['draft_id']) is None
-    preview = (await quote_optional.handle('0', context, workflow.session(context)))[0]
+    preview = reply[0]
     saved = confirmations.get_confirmation(preview.confirmation_id)
     assert json.loads(saved['arguments_json'])['pricelist_id'] == 3
 

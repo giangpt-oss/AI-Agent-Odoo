@@ -203,6 +203,17 @@ def interpret_stock_draft_reply(text: str, active_draft: dict[str, Any]) -> Opti
             if m_p:
                 payload["partner_query"] = m_p[1].strip(" ,;.")
                 continue
+            m_qty_only = re.fullmatch(
+                r"(?:số lượng|sl)\s*[:\-]?\s*(?P<qty>\d+(?:[.,]\d+)?)"
+                r"(?:\s*(?:cái|chiếc|bộ|hộp|thùng|kg|g|lít|mét|m|cây|cuộn|túi|gói|chai|lon|bịch|tấm|đơn vị))?",
+                ln, re.I,
+            )
+            if m_qty_only and non_product_lines:
+                prev_prod = re.sub(r"^(?:sản phẩm|sp)\s*[:\-]?\s*", "", non_product_lines.pop(), flags=re.I).strip(" -–—:;,.")
+                qty_val = float(m_qty_only["qty"].replace(",", "."))
+                if prev_prod and qty_val > 0:
+                    parsed_lines.append({"product_query": prev_prod, "quantity": qty_val})
+                    continue
             segs = _parse_product_segments(ln)
             if segs:
                 parsed_lines.extend({"product_query": s["product_query"], "quantity": s["quantity"]} for s in segs if s.get("product_query"))
