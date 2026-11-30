@@ -45,39 +45,70 @@ def state_prompt(draft):
 
 
 def quote_details(draft):
+    from app.business.quote_optional import BY_FIELD, _label_value
+
     data = draft['quotation_data']
     hints = draft.get('quotation_hints', {})
-    details = ['Khách hàng: ' + str(hints.get('partner_label') or hints.get('customer_query') or data.get('partner_id') or 'chưa nhập')]
-    details.append('Bảng giá: ' + str(hints.get('pricelist_label') or 'chưa chọn'))
-    details.append('Điều khoản thanh toán: ' + str(hints.get('payment_term_label') or hints.get('payment_term_query') or 'chưa chọn'))
+    opt = data.get('optional_fields') or {}
+    opt_labels = hints.get('optional_labels') or {}
+
+    def _opt_display(field: str, fallback: str, direct_key: str | None = None) -> str:
+        if direct_key and data.get(direct_key) not in (None, '', False):
+            return str(data[direct_key])
+        if field in opt and opt[field] not in (None, '', False):
+            return str(opt_labels.get(field) or _label_value(opt[field]))
+        return fallback
+
+    details = [
+        '- Khách hàng: ' + str(hints.get('partner_label') or hints.get('customer_query') or data.get('partner_id') or 'chưa nhập'),
+        '- Bảng giá: ' + str(hints.get('pricelist_label') or data.get('pricelist_id') or 'chưa chọn'),
+        '- Ngày hết hạn báo giá: ' + str(data.get('validity_date') or '(chưa điền)'),
+        '- Điều khoản thanh toán: ' + str(hints.get('payment_term_label') or hints.get('payment_term_query') or data.get('payment_term_id') or 'chưa chọn'),
+        '- Tham chiếu khách hàng: ' + _opt_display('client_order_ref', '(chưa điền)', 'client_order_ref'),
+        '- Nhân viên sales: ' + _opt_display('user_id', '(mặc định Odoo)'),
+        '- Bộ phận sales: ' + _opt_display('team_id', '(mặc định Odoo)'),
+        '- Kho hàng: ' + _opt_display('warehouse_id', '(mặc định Odoo)'),
+        '- Ngày giao hàng: ' + _opt_display('commitment_date', '(chưa điền)'),
+        '- Thời gian bảo trì: ' + _opt_display('x_studio_thoi_gian_bao_tri', '(chưa điền)'),
+        '- Ghi chú: ' + str(data.get('note') or '(chưa điền)'),
+    ]
+    extra_direct = {
+        'partner_invoice_id': 'Địa chỉ hóa đơn (ID)',
+        'partner_shipping_id': 'Địa chỉ giao hàng (ID)',
+        'fiscal_position_id': 'Vị thế thuế (ID)',
+        'currency_id': 'Tiền tệ (ID)',
+        'origin': 'Chứng từ gốc',
+    }
+    details.extend(f"- {label}: {data[name]}" for name, label in extra_direct.items() if name in data)
+    details.extend(f"- {name}: {value}" for name, value in data.get('custom_fields', {}).items())
+
+    already_shown_opt = {'client_order_ref', 'user_id', 'team_id', 'warehouse_id', 'commitment_date', 'x_studio_thoi_gian_bao_tri'}
+    for field, value in opt.items():
+        if field in already_shown_opt:
+            continue
+        details.append(f"- {BY_FIELD.get(field, field)}: {opt_labels.get(field) or _label_value(value)}")
+
+    if data.get('lines'):
+        details.append('Sản phẩm & số lượng:')
     for index, line in enumerate(data.get('lines', []), 1):
         product = hints.get(f'product_label_{index}') or hints.get(f'product_query_{index}') or line.get('product_id') or 'chưa nhập'
-        quantity = line.get('quantity') or 'chưa nhập'
+        raw_qty = line.get('quantity')
         price = 'giá niêm yết Odoo' if line.get('use_catalog_price') else line.get('price_unit', 'theo bảng giá Odoo')
         taxes = line.get('tax_ids')
         tax_label = 'theo Odoo' if taxes is None else ', '.join(map(str, taxes)) if taxes else 'không thuế'
-        details.append(f"Dòng {index}: {product} | Số lượng: {quantity} | Đơn giá: {price} | Thuế: {tax_label}")
+        if raw_qty is None:
+            details.append(f"- {product} — Số lượng: chưa nhập (Đơn giá: {price} · Thuế: {tax_label})")
+        else:
+            qty_str = str(int(raw_qty)) if isinstance(raw_qty, float) and raw_qty.is_integer() else str(raw_qty)
+            details.append(f"- {product} - {qty_str} (Đơn giá: {price} · Thuế: {tax_label})")
         if line.get('name'):
-            details.append('Mô tả: ' + line['name'])
+            details.append('     Mô tả: ' + line['name'])
         if line.get('uom_id'):
-            details.append(f"Đơn vị tính (ID): {line['uom_id']}")
+            details.append(f"     Đơn vị tính (ID): {line['uom_id']}")
         if 'customer_lead' in line:
-            details.append(f"Thời gian giao hàng: {line['customer_lead']} ngày.")
+            details.append(f"     Thời gian giao hàng: {line['customer_lead']} ngày.")
         for name, value in line.get('custom_fields', {}).items():
-            details.append(f"{name}: {value}")
-    labels = {'validity_date': 'Ngày hết hạn báo giá', 'note': 'Ghi chú',
-              'client_order_ref': 'Tham chiếu khách hàng', 'partner_invoice_id': 'Địa chỉ hóa đơn (ID)',
-              'partner_shipping_id': 'Địa chỉ giao hàng (ID)',
-              'payment_term_id': 'Điều khoản thanh toán (ID)', 'fiscal_position_id': 'Vị thế thuế (ID)',
-              'currency_id': 'Tiền tệ (ID)', 'origin': 'Chứng từ gốc'}
-    details.extend(f"{label}: {data[name]}" for name, label in labels.items() if name in data)
-    details.extend(f"{name}: {value}" for name, value in data.get('custom_fields', {}).items())
-    if data.get('optional_fields'):
-        from app.business.quote_optional import BY_FIELD, _label_value
-        labels = hints.get('optional_labels', {})
-        details.append('Thông tin tùy chọn:')
-        details.extend(f"{BY_FIELD[field]}: {labels.get(field) or _label_value(value)}"
-                       for field, value in data['optional_fields'].items())
+            details.append(f"     {name}: {value}")
     return "\n".join(details)
 
 

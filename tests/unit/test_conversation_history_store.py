@@ -81,3 +81,53 @@ def test_session_max_turns_truncation(store):
     assert len(session["history"]) == 20
     assert session["history"][0]["content"] == "Message 5"
     assert session["history"][-1]["content"] == "Message 24"
+
+
+def test_next_day_resets_entire_session_including_business_draft(tmp_path):
+    store = ConversationHistoryStore(db_path=str(tmp_path / "daily.db"))
+    store.append_turn("https://odoo.local", 1, 777, "bind_1", "user", "Tạo đơn mua hôm qua")
+    store.set_active_draft(
+        "https://odoo.local",
+        1,
+        777,
+        "bind_1",
+        {"draft_type": "business", "business_action": "business.purchases.create", "updated_at": time.time()},
+    )
+    store.set_pending_clarification("https://odoo.local", 1, 777, "bind_1", {"kind": "choice"})
+
+    # Giả lập phiên từ hôm qua (26 giờ trước)
+    yesterday = time.time() - 26 * 3600
+    with store._get_connection() as conn:
+        conn.execute("UPDATE conversation_sessions SET updated_at = ?", (yesterday,))
+        conn.commit()
+
+    # claim_turn_lease không được phép ghi đè updated_at khiến phiên hôm qua sống lại
+    lease = store.claim_turn_lease("https://odoo.local", 1, 777, "bind_1")
+    assert lease is not None
+
+    session = store.get_session("https://odoo.local", 1, 777, "bind_1")
+    assert session["history"] == []
+    assert session["last_read"] == {}
+    assert session["active_draft"] is None
+    assert session["pending_clarification"] is None
+
+
+def test_stale_previous_day_draft_is_dropped_even_if_row_updated_today(tmp_path):
+    store = ConversationHistoryStore(db_path=str(tmp_path / "stale_draft.db"))
+    yesterday = time.time() - 36 * 3600
+    store.set_active_draft(
+        "https://odoo.local",
+        1,
+        777,
+        "bind_1",
+        {"draft_type": "business", "business_action": "business.purchases.create"},
+    )
+    with store._get_connection() as conn:
+        conn.execute(
+            "UPDATE conversation_sessions SET active_draft_json = ?",
+            (f'{{"draft_type": "business", "business_action": "business.purchases.create", "updated_at": {yesterday}}}',),
+        )
+        conn.commit()
+
+    session = store.get_session("https://odoo.local", 1, 777, "bind_1")
+    assert session["active_draft"] is None

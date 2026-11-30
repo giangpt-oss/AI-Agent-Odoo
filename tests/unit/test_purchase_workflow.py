@@ -155,7 +155,9 @@ class TestPurchasePreviewAndConfirmationUX:
         assert "Công ty:" not in text
         assert "Nhà cung cấp: Azure Interior" in text
         assert "None →" not in text
-        assert "1. Bàn làm việc — SL: 3 Cái · Đơn giá: 500,000 · Thuế: 10% · Ngày nhận: 2026-12-30" in text
+        assert "Sản phẩm & số lượng:" in text
+        assert "- Bàn làm việc - 3 Cái (Đơn giá: 500,000 · Thuế: 10%)" in text
+        assert "- Ngày nhận hàng dự kiến: 2026-12-30" in text
         assert "Người nhận: Azure Interior <vendor@example.com>" in text
 
     def test_human_label_for_purchases(self):
@@ -326,3 +328,60 @@ def test_purchase_draft_never_hijacks_rag_questions_or_cancel_phrases():
     assert interpret_purchase_draft_reply("không chọn", empty_draft) is None
     assert interpret_purchase_draft_reply("hủy tạo đơn hàng", empty_draft) == {"action": "cancel"}
     assert interpret_purchase_draft_reply("hủy đơn mua hàng", empty_draft) == {"action": "cancel"}
+
+
+def test_purchase_draft_reply_pairs_multiline_product_with_separate_qty_line():
+    empty_draft = {
+        "draft_type": "business",
+        "business_action": "business.purchases.create",
+        "business_data": {},
+    }
+    res = interpret_purchase_draft_reply(
+        "Pagani\nMáy kéo giãn cột sống dùng trong y tế. Model: ET800\nsố lượng 5",
+        empty_draft,
+    )
+    assert res == {
+        "action": "update",
+        "supplier_query": "Pagani",
+        "lines": [{"product_query": "Máy kéo giãn cột sống dùng trong y tế. Model: ET800", "quantity": 5.0}],
+    }
+
+    with_supplier = {
+        "draft_type": "business",
+        "business_action": "business.purchases.create",
+        "business_data": {"values": {"partner_id": 131488}},
+    }
+    res2 = interpret_purchase_draft_reply(
+        "Máy kéo giãn cột sống dùng trong y tế. Model: ET800\nsố lượng 5\nđơn giá 10tr",
+        with_supplier,
+    )
+    assert res2 == {
+        "action": "update",
+        "lines": [{
+            "product_query": "Máy kéo giãn cột sống dùng trong y tế. Model: ET800",
+            "quantity": 5.0,
+            "price_unit": 10_000_000.0,
+        }],
+    }
+
+
+def test_purchase_create_preview_lists_all_filled_and_blank_fields():
+    preview = {
+        "title": "Tạo RFQ mua",
+        "changes": [
+            {"field": "partner_id", "label": "Nhà cung cấp", "after": "Pagani"},
+            {"field": "partner_ref", "label": "Mã nhà cung cấp", "after": "PG-01"},
+        ],
+        "lines": [
+            {"product": "Máy kéo giãn ET800", "quantity": 5, "price_unit": 50000000},
+        ],
+    }
+    text = operations.preview_text(preview, business_action="business.purchases.create")
+    assert "- Nhà cung cấp: Pagani" in text
+    assert "- Mã nhà cung cấp: PG-01" in text
+    assert "- Tiền tệ: (mặc định Odoo)" in text
+    assert "- Ngày nhận hàng dự kiến: (chưa điền)" in text
+    assert "- Điều khoản thanh toán: (chưa điền)" in text
+    assert "- Ghi chú: (chưa điền)" in text
+    assert "Máy kéo giãn ET800" in text
+    assert "bấm Xác nhận" in text

@@ -85,8 +85,12 @@ class NaturalPipeline:
                 return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.purchase_flow', parameters=purchase)
             if purchase := interpret_purchase_create(clean_text):
                 return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.purchase_create', parameters=purchase)
+            from app.business.slot_extractor import extract_draft_slots, try_pair_pending_product
+
             stock_draft = str(active.get('business_action', '')).startswith('business.stock.')
             if stock_draft:
+                if draft_reply := try_pair_pending_product(clean_text, active):
+                    return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.stock_create', parameters=draft_reply)
                 if draft_reply := interpret_stock_draft_reply(clean_text, active):
                     return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.stock_create', parameters=draft_reply)
             purchase_draft = str(active.get('business_action', '')).startswith('business.purchases.')
@@ -98,6 +102,8 @@ class NaturalPipeline:
                         tool_name='business.purchase_create',
                         parameters={'action': 'optional_reply', 'text': clean_text},
                     )
+                if draft_reply := try_pair_pending_product(clean_text, active):
+                    return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.purchase_create', parameters=draft_reply)
                 if draft_reply := interpret_purchase_draft_reply(clean_text, active):
                     return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.purchase_create', parameters=draft_reply)
             detected = detect_domains(clean_text)
@@ -106,6 +112,16 @@ class NaturalPipeline:
                 r"drive|gmail|calendar|docs|sheets|slides|mail|email|lịch|cuộc họp)\b",
                 lower,
             ))
+            confirm_words = {'xác nhận', 'đồng ý', 'ok xác nhận', 'hủy', 'hủy bỏ', 'không xác nhận', 'từ chối'}
+            if (purchase_draft or stock_draft) and not off_topic_query and lower.rstrip('.!') not in confirm_words:
+                slot_domain = 'purchases' if purchase_draft else 'stock'
+                slot_tool = 'business.purchase_create' if purchase_draft else 'business.stock_create'
+                extracted = await extract_draft_slots(slot_domain, clean_text, active)
+                if extracted:
+                    if extracted.get('action') == 'off_topic':
+                        off_topic_query = True
+                    else:
+                        return IntentAnalysisResult(intent_type=IntentType.READ, tool_name=slot_tool, parameters=extracted)
             if (purchase_draft or stock_draft) and off_topic_query and not (detected & {'purchases', 'stock'}):
                 topic_context = dict(session_context or {})
                 topic_context.pop("active_draft", None)
@@ -120,16 +136,28 @@ class NaturalPipeline:
                 and 'reports' not in detected
                 and not (detected & {'calendar', 'drive', 'docs', 'sheets', 'slides', 'tasks'})
             )
-            if stock_request or (stock_draft and not off_topic_query and lower.rstrip('.!') not in {
-                    'xác nhận', 'đồng ý', 'ok xác nhận', 'hủy', 'hủy bỏ', 'không xác nhận', 'từ chối'}):
+            if stock_request and not stock_draft and '?' not in clean_text and re.search(
+                r"\b(?:tạo|lập|lên|nhập kho|xuất kho|giao hàng|chuyển kho|tao|lap|nhap kho|xuat kho|giao hang|chuyen kho)\b",
+                lower,
+            ):
+                extracted = await extract_draft_slots('stock', clean_text, None)
+                if extracted and extracted.get('action') == 'start':
+                    return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.stock_create', parameters=extracted)
+            if stock_request or (stock_draft and not off_topic_query and lower.rstrip('.!') not in confirm_words):
                 return await self._dispatch_with_llm(clean_text, context, session_context, domains=['stock'])
             purchase_request = (
                 'purchases' in detected
                 and 'reports' not in detected
                 and not (detected & {'calendar', 'drive', 'docs', 'sheets', 'slides', 'tasks'})
             )
-            if purchase_request or (purchase_draft and not off_topic_query and lower.rstrip('.!') not in {
-                    'xác nhận', 'đồng ý', 'ok xác nhận', 'hủy', 'hủy bỏ', 'không xác nhận', 'từ chối'}):
+            if purchase_request and not purchase_draft and '?' not in clean_text and re.search(
+                r"\b(?:tạo|lập|đặt|lên|mua|rfq|tao|lap|dat|mua)\b",
+                lower,
+            ):
+                extracted = await extract_draft_slots('purchases', clean_text, None)
+                if extracted and extracted.get('action') == 'start':
+                    return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.purchase_create', parameters=extracted)
+            if purchase_request or (purchase_draft and not off_topic_query and lower.rstrip('.!') not in confirm_words):
                 return await self._dispatch_with_llm(clean_text, context, session_context, domains=['purchases'])
         if (active.get('quotation_hints') or {}).get('unclassified_product_candidate') or (active.get('quotation_hints') or {}).get('product_query_1_needs_confirmation'):
             from app.business.quote_local import interpret as interpret_quote_local

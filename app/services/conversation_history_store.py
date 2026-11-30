@@ -2,13 +2,14 @@
 """Kho lưu trữ lịch sử và trạng thái hội thoại đa lượt bằng SQLite.
 
 Quản lý ngữ cảnh theo tenant, database, user_id, chat_id, telegram_binding_id.
-- Giới hạn 20 lượt gần nhất, TTL 30 phút.
-- Tự động reset ngữ cảnh khi hết hạn hoặc khi đổi binding_id.
+- Ghi nhớ phiên chat trong cùng 1 ngày (theo múi giờ Asia/Ho_Chi_Minh, tối đa 20 lượt gần nhất).
+- Tự động reset toàn bộ ngữ cảnh (bao gồm cả nháp nghiệp vụ) khi sang ngày mới hoặc khi đổi binding_id.
 - Hỗ trợ versioning cho bản nháp (draft).
 - Hỗ trợ tuần tự hóa (turn lease) các turn của cùng một session.
 - Đặt database trong AGENT_DATA_DIR bền vững (khớp volume Docker).
 """
 
+from datetime import datetime
 import json
 import logging
 import os
@@ -17,8 +18,11 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
+DEFAULT_SESSION_TZ = "Asia/Ho_Chi_Minh"
+DAILY_RESET_SECONDS = 86400
 
 
 def _get_default_db_path() -> str:
@@ -35,13 +39,26 @@ class ConversationHistoryStore:
     def __init__(
         self,
         db_path: Optional[str] = None,
-        ttl_seconds: int = 1800,
+        ttl_seconds: int = DAILY_RESET_SECONDS,
         max_turns: int = 20,
+        session_timezone: str = DEFAULT_SESSION_TZ,
     ) -> None:
         self.db_path = db_path or _get_default_db_path()
         self.ttl_seconds = ttl_seconds
         self.max_turns = max_turns
+        self.session_timezone = session_timezone
         self._init_db()
+
+    def _is_different_day(self, ts: Optional[float], now: float) -> bool:
+        if not ts:
+            return False
+        try:
+            tz = ZoneInfo(self.session_timezone)
+            prev_date = datetime.fromtimestamp(float(ts), tz=tz).date()
+            curr_date = datetime.fromtimestamp(float(now), tz=tz).date()
+            return prev_date != curr_date
+        except Exception:
+            return (float(now) - float(ts)) >= DAILY_RESET_SECONDS
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
@@ -172,12 +189,33 @@ class ConversationHistoryStore:
                     "pending_clarification": None,
                 }
 
-            # Kiểm tra TTL (30 phút)
-            if now - row["updated_at"] > self.ttl_seconds:
+            # Sang ngày mới (theo lịch địa phương) hoặc quá 24h -> reset toàn bộ phiên chat, kể cả nháp cũ
+            updated_at = row["updated_at"] if "updated_at" in row.keys() else None
+            if updated_at and (
+                self._is_different_day(updated_at, now)
+                or (now - float(updated_at)) >= DAILY_RESET_SECONDS
+            ):
+                conn.execute("DELETE FROM conversation_sessions WHERE session_key = ?", (key,))
+                conn.commit()
+                return {
+                    "history": [],
+                    "last_read": {},
+                    "active_draft": None,
+                    "pending": None,
+                    "pending_clarification": None,
+                }
+
+            # Kiểm tra TTL trong cùng ngày (nếu được cấu hình ngắn hơn 1 ngày)
+            if updated_at and (now - float(updated_at)) > self.ttl_seconds:
                 draft = json.loads(row['active_draft_json'] or '{}')
-                durable = draft.get('draft_type') in ('quotation', 'business') and (binding_id or 'default') == row['binding_id']
-                # Business work survives conversational context expiry. Never retain
-                # lookup candidates or confirmations as implicit fresh approval.
+                draft_ts = draft.get("updated_at") if isinstance(draft, dict) else None
+                same_day_draft = not self._is_different_day(draft_ts, now)
+                durable = (
+                    same_day_draft
+                    and draft.get('draft_type') in ('quotation', 'business')
+                    and (binding_id or 'default') == row['binding_id']
+                )
+                # Business work survives short in-day context expiry, never across days.
                 if durable:
                     conn.execute("UPDATE conversation_sessions SET history_json='[]', last_read_json='{}', pending_confirmation_json='{}', pending_clarification_json='{}', updated_at=? WHERE session_key=?", (now, key))
                 else:
@@ -211,17 +249,14 @@ class ConversationHistoryStore:
             pending = json.loads(row["pending_confirmation_json"] or "{}")
             clarification = json.loads(row["pending_clarification_json"] or "{}") if "pending_clarification_json" in row.keys() else {}
 
-            # Tự động làm mới lịch sử + last_read nếu phiên không hoạt động quá 4 giờ và không có nháp/xác nhận đang chờ
-            updated_at = row["updated_at"] if "updated_at" in row.keys() else None
-            if (
-                updated_at
-                and (time.time() - float(updated_at)) > 4 * 3600
-                and not draft
-                and not pending
-            ):
-                history = []
-                last_read = {}
-                clarification = {}
+            # Dọn dẹp bản nháp cũ còn sót từ ngày trước (ví dụ từ phiên trước bản nâng cấp)
+            if isinstance(draft, dict) and draft and self._is_different_day(draft.get("updated_at"), now):
+                draft = {}
+                conn.execute(
+                    "UPDATE conversation_sessions SET active_draft_json = '{}' WHERE session_key = ?",
+                    (key,),
+                )
+                conn.commit()
 
             return {
                 "history": history,
@@ -556,10 +591,10 @@ class ConversationHistoryStore:
             conn.execute(
                 """
                 UPDATE conversation_sessions
-                SET lease_token = ?, lease_expires_at = ?, updated_at = ?
+                SET lease_token = ?, lease_expires_at = ?
                 WHERE session_key = ?
                 """,
-                (token, expires_at, now, key),
+                (token, expires_at, key),
             )
             conn.commit()
             return token

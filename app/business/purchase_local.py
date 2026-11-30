@@ -268,10 +268,49 @@ def _parse_product_segments(raw_items: str, default_date_planned: Optional[str] 
     lines: list[dict[str, Any]] = []
     # Split on comma, semicolon, newline, or " và "
     segments = [seg.strip() for seg in re.split(r"[,;\n]+|\s+và\s+", raw_items) if seg.strip()]
+    pending_prod: Optional[str] = None
     for seg in segments:
         # Skip bare dates or punctuation
         if re.fullmatch(r"\d{1,2}[/-]\d{1,2}[/-]\d{4}", seg) or not re.search(r"[a-zA-ZÀ-ỹ0-9]", seg):
             continue
+
+        # Standalone quantity segment paired with the preceding product segment (e.g. "Máy ET800\nsố lượng 5")
+        m_qty_only = re.fullmatch(
+            r"(?:số lượng|sl)\s*[:\-]?\s*(?P<qty>\d+(?:[.,]\d+)?)"
+            r"(?:\s*(?:cái|chiếc|bộ|hộp|thùng|kg|g|lít|mét|m|cây|cuộn|túi|gói|chai|lon|bịch|tấm|đơn vị))?"
+            r"(?:\s+(?:đơn\s*giá|giá)\s*[:\-]?\s*(?P<price>\d[\d.,]*(?:\s*(?:k|tr|triệu|trieu|vnd|vnđ|đ))?))?",
+            seg, re.I,
+        )
+        if m_qty_only and pending_prod:
+            prod = re.sub(r"^(?:sản phẩm|sp)\s*[:\-]?\s*", "", pending_prod, flags=re.I)
+            prod = re.sub(r"\s+mã\s+\S+$", "", prod, flags=re.I).strip(" -–—:;,.")
+            qty = float(m_qty_only["qty"].replace(",", "."))
+            pending_prod = None
+            if prod and qty > 0:
+                item: dict[str, Any] = {
+                    "product_query": "" if prod.casefold() in _ARBITRARY_QUERIES else prod,
+                    "quantity": qty,
+                }
+                if m_qty_only["price"]:
+                    p_val = parse_price_value(m_qty_only["price"])
+                    if p_val is not None:
+                        item["price_unit"] = p_val
+                if default_date_planned:
+                    item["date_planned"] = default_date_planned
+                lines.append(item)
+            continue
+
+        # Standalone price segment paired with the preceding product line (e.g. "đơn giá 10tr")
+        m_price_only = re.fullmatch(
+            r"(?:đơn\s*giá|giá)\s*[:\-]?\s*(?P<price>\d[\d.,]*(?:\s*(?:k|tr|triệu|trieu|vnd|vnđ|đ))?)",
+            seg, re.I,
+        )
+        if m_price_only and lines:
+            p_val = parse_price_value(m_price_only["price"])
+            if p_val is not None:
+                lines[-1]["price_unit"] = p_val
+            continue
+
         price_unit: Optional[float] = None
         m_price = re.search(r"(?:\s+|^)(?:đơn\s*giá|giá)\s*[:\-]?\s*(\d[\d.,]*(?:\s*(?:k|tr|triệu|trieu|vnd|vnđ|đ))?)\b", seg, re.I)
         if m_price:
@@ -299,9 +338,10 @@ def _parse_product_segments(raw_items: str, default_date_planned: Optional[str] 
             qty = float(m2["qty"].replace(",", "."))
 
         if prod and qty and qty > 0:
+            pending_prod = None
             prod = re.sub(r"\s+mã\s+\S+$", "", prod, flags=re.I).strip(" ,;.")
             if prod:
-                item: dict[str, Any] = {
+                item = {
                     "product_query": "" if prod.casefold() in _ARBITRARY_QUERIES else prod,
                     "quantity": qty,
                 }
@@ -310,6 +350,8 @@ def _parse_product_segments(raw_items: str, default_date_planned: Optional[str] 
                 if default_date_planned:
                     item["date_planned"] = default_date_planned
                 lines.append(item)
+        else:
+            pending_prod = seg
     return lines
 
 
@@ -346,7 +388,7 @@ def interpret_purchase_create(text: str) -> Optional[dict[str, Any]]:
     # Must clearly indicate creating a new RFQ / purchase order
     prefix = re.match(
         r"^(?:(?:hãy|giúp tôi|tôi muốn|cần|muốn)\s+)?(?:(?:tạo|lập|đặt|lên)\s+(?:(?:một|1|mới)\s+)?(?:rfq(?:\s+mua hàng)?|yêu cầu báo giá mua(?:\s+hàng)?|đơn mua(?:\s+hàng)?|đơn đặt hàng(?:\s+mua)?)|mua\s+(?=\d))(?P<rest>.*)$",
-        clean, re.I,
+        clean, re.I | re.S,
     )
     if not prefix:
         return None
@@ -373,14 +415,14 @@ def interpret_purchase_create(text: str) -> Optional[dict[str, Any]]:
     supplier: Optional[str] = None
     items_text = ""
 
-    # Form A: "... (cho/từ/của) (nhà cung cấp|NCC) <supplier> [,;:] <items>"
+    # Form A: "... (cho/từ/của) (nhà cung cấp|NCC) <supplier> [,;:\n] <items>"
     m_sup_first = re.match(
-        r"^(?:(?:cho|từ|của|với)\s+)?(?:nhà cung cấp|ncc)\s+(?P<sup_and_rest>.+)$",
-        body, re.I,
+        r"^(?:(?:cho|từ|của|với)\s+)?(?:nhà cung cấp|ncc)\s*[:\-]?\s*(?P<sup_and_rest>.+)$",
+        body, re.I | re.S,
     )
     # Form B: "<items> (từ|của|cho) (nhà cung cấp|NCC) <supplier>"
     m_sup_last = re.search(
-        r"(?:[,;]\s*|\s+)(?:từ|của|cho)\s+(?:nhà cung cấp|ncc)\s+(?P<supplier>[^,;\n.]+)$",
+        r"(?:[,;\n]\s*|\s+)(?:từ|của|cho)\s+(?:nhà cung cấp|ncc)\s*[:\-]?\s*(?P<supplier>[^,;\n.]+)$",
         body, re.I,
     )
 
@@ -398,6 +440,22 @@ def interpret_purchase_create(text: str) -> Optional[dict[str, Any]]:
     elif m_sup_last:
         supplier = m_sup_last["supplier"].strip(" ,;:.")
         items_text = body[:m_sup_last.start()].strip(" ,;:.")
+    elif "\n" in body:
+        # Multi-line one-shot: e.g. "Tạo đơn mua hàng\nPagani\nMáy ET800\nsố lượng 5"
+        multi = interpret_purchase_draft_reply(
+            body,
+            {"draft_type": "business", "business_action": "business.purchases.create", "business_data": {}},
+        )
+        if multi:
+            supplier = multi.get("supplier_query")
+            lines_from_multi = multi.get("lines") or []
+            if lines_from_multi:
+                payload_multi: dict[str, Any] = {"action": "start", "lines": lines_from_multi}
+                if supplier is not None:
+                    payload_multi["supplier_query"] = "" if supplier.casefold() in _ARBITRARY_QUERIES else supplier
+                payload_multi.update(extra)
+                return payload_multi
+        items_text = body
     else:
         # Only product lines provided (no supplier yet)
         items_text = body
@@ -471,12 +529,43 @@ def interpret_purchase_draft_reply(text: str, active_draft: dict[str, Any]) -> O
             if m_sup_ln:
                 payload["supplier_query"] = m_sup_ln[1].strip(" ,;.")
                 continue
+            m_qty_only = re.fullmatch(
+                r"(?:số lượng|sl)\s*[:\-]?\s*(?P<qty>\d+(?:[.,]\d+)?)"
+                r"(?:\s*(?:cái|chiếc|bộ|hộp|thùng|kg|g|lít|mét|m|cây|cuộn|túi|gói|chai|lon|bịch|tấm|đơn vị))?"
+                r"(?:[,;\s]+(?:đơn\s*giá|giá)\s*[:\-]?\s*(?P<price>\d[\d.,]*(?:\s*(?:k|tr|triệu|trieu|vnd|vnđ|đ))?))?",
+                ln, re.I,
+            )
+            if m_qty_only and non_product_lines:
+                prev_prod = re.sub(r"^(?:sản phẩm|sp)\s*[:\-]?\s*", "", non_product_lines.pop(), flags=re.I).strip(" -–—:;,.")
+                qty_val = float(m_qty_only["qty"].replace(",", "."))
+                if prev_prod and qty_val > 0:
+                    item = {
+                        "product_query": "" if prev_prod.casefold() in _ARBITRARY_QUERIES else prev_prod,
+                        "quantity": qty_val,
+                    }
+                    if m_qty_only["price"]:
+                        p_val = parse_price_value(m_qty_only["price"])
+                        if p_val is not None:
+                            item["price_unit"] = p_val
+                    if extra.get("date_planned"):
+                        item["date_planned"] = extra["date_planned"]
+                    parsed_lines.append(item)
+                    continue
+            m_price_only = re.fullmatch(
+                r"(?:đơn\s*giá|giá)\s*[:\-]?\s*(?P<price>\d[\d.,]*(?:\s*(?:k|tr|triệu|trieu|vnd|vnđ|đ))?)",
+                ln, re.I,
+            )
+            if m_price_only and parsed_lines:
+                p_val = parse_price_value(m_price_only["price"])
+                if p_val is not None:
+                    parsed_lines[-1]["price_unit"] = p_val
+                    continue
             m_single_ln = re.fullmatch(
                 r"(?:sản phẩm\s+)?(?P<prod>.+?)\s*(?:[-–—:,;]\s*|\s+)(?:số lượng|sl)\s*[:\-]?\s*(?P<qty>\d+(?:[.,]\d+)?)",
                 ln, re.I,
             )
             if m_single_ln:
-                item: dict[str, Any] = {
+                item = {
                     "product_query": m_single_ln["prod"].strip(" -–—:;,."),
                     "quantity": float(m_single_ln["qty"].replace(",", ".")),
                 }
@@ -519,6 +608,15 @@ def interpret_purchase_draft_reply(text: str, active_draft: dict[str, Any]) -> O
             return payload
         lines = _parse_product_segments(body, default_date_planned=extra.get("date_planned"))
         if lines:
+            if not has_supplier and "supplier_query" not in payload and re.search(r"[,;]", body):
+                first_seg = re.split(r"[,;]", body, maxsplit=1)[0].strip(" ,;.")
+                if (
+                    first_seg
+                    and not _parse_product_segments(first_seg)
+                    and not re.match(r"^(?:sản phẩm|sp|số lượng|sl|đơn giá|giá)\b", first_seg, re.I)
+                    and all(first_seg.casefold() not in (ln.get("product_query") or "").casefold() for ln in lines)
+                ):
+                    payload["supplier_query"] = first_seg
             payload["lines"] = lines
             return payload
 
