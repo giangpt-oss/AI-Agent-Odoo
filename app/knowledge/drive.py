@@ -1,9 +1,13 @@
-"""On-demand retrieval from Drive. Downloaded content lives only for the current question."""
+"""On-demand retrieval from Drive with content-hashed chunk caching and IDF ranking."""
 import asyncio
 import base64
+from collections import OrderedDict
+import hashlib
 import io
+import math
 import re
 import tempfile
+import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from zipfile import BadZipFile, ZipFile
@@ -85,10 +89,47 @@ def resolve_drive_follow_up(question: str, history: list[dict]) -> str:
     return question
 
 
+_CHUNK_CACHE_MAX_FILES = 32
+_CHUNK_CACHE_LOCK = threading.Lock()
+_CHUNK_CACHE: OrderedDict[tuple[str, str], list[tuple[object, frozenset[str], str]]] = OrderedDict()
+
+
+def _get_or_parse_chunks(key: str, suffix: str, raw: bytes, directory: str) -> list[tuple[object, frozenset[str], str]]:
+    digest = hashlib.sha256(raw).hexdigest()
+    cache_key = (key, digest)
+    with _CHUNK_CACHE_LOCK:
+        cached = _CHUNK_CACHE.get(cache_key)
+        if cached is not None:
+            _CHUNK_CACHE.move_to_end(cache_key)
+            return cached
+
+    path = Path(directory) / (key + suffix)
+    path.write_bytes(raw)
+    chunks = indexing_service._sync_parse_and_chunk(str(path), KINDS[suffix], key)
+    entries = [
+        (chunk, frozenset(sparse_terms(chunk.text)), " ".join(chunk.text.casefold().split()))
+        for chunk in chunks
+    ]
+    if entries:
+        with _CHUNK_CACHE_LOCK:
+            _CHUNK_CACHE[cache_key] = entries
+            _CHUNK_CACHE.move_to_end(cache_key)
+            while len(_CHUNK_CACHE) > _CHUNK_CACHE_MAX_FILES:
+                _CHUNK_CACHE.popitem(last=False)
+    return entries
+
+
 def extract_evidence(files, question, *, direct=False):
     query_terms = set(sparse_terms(question))
     query_terms -= set(sparse_terms(" ".join(STOPWORDS)))
-    evidence, failed = [], 0
+    clean_phrase = " ".join(
+        w for w in re.findall(r"[0-9A-Za-zÀ-ỹ]+", (question or "").casefold())
+        if w not in STOPWORDS
+    )
+    use_phrase = len(clean_phrase.split()) >= 2
+
+    parsed_files: list[tuple[str, str, set[str], list[tuple[object, frozenset[str], str]]]] = []
+    failed = 0
     with tempfile.TemporaryDirectory(prefix="agent-drive-") as directory:
         for file in files:
             suffix, key = file.get("suffix"), file.get("id", "")
@@ -103,32 +144,63 @@ def extract_evidence(files, question, *, direct=False):
                     with ZipFile(io.BytesIO(raw)) as archive:
                         if sum(entry.file_size for entry in archive.infolist()) > 40 * 1024 * 1024:
                             raise ValueError("Expanded document too large")
-                path = Path(directory) / (key + suffix)
-                path.write_bytes(raw)
-                chunks = indexing_service._sync_parse_and_chunk(str(path), KINDS[suffix], key)
+                entries = _get_or_parse_chunks(key, suffix, raw, directory)
             except (ValueError, OSError, KeyError, BadZipFile, PyPdfError,
                     PackageNotFoundError, InvalidFileException, XMLSyntaxError):
                 failed += 1
                 continue
-            if not chunks:
+            if not entries:
                 failed += 1
+                continue
             title = " ".join(str(file.get("name") or "Tệp Drive").split())[:180]
-            title_terms = set(sparse_terms(title))
-            for chunk in chunks:
-                words = set(sparse_terms(chunk.text))
-                score = sum(3 if term.startswith("id") else 1 for term in query_terms & words)
-                score += len(query_terms & title_terms)
-                if score or direct:
-                    evidence.append(SearchResult(chunk_id=chunk.chunk_id, source_id=key, title=title,
-                        content=chunk.text, score=score, source={"page": chunk.page, "sheet": chunk.sheet,
-                            "section": chunk.section, "url": f"https://drive.google.com/open?id={key}"}))
+            parsed_files.append((key, title, set(sparse_terms(title)), entries))
+
+    # Compute IDF weights across all chunks (zero API cost, huge precision boost on 1,000-page PDFs)
+    total_chunks = sum(len(entries) for _, _, _, entries in parsed_files)
+    df: dict[str, int] = {}
+    if query_terms and total_chunks > 0:
+        for _, _, _, entries in parsed_files:
+            for _, words, _ in entries:
+                for term in query_terms & words:
+                    df[term] = df.get(term, 0) + 1
+
+    evidence: list[SearchResult] = []
+    for key, title, title_terms, entries in parsed_files:
+        title_bonus = float(len(query_terms & title_terms))
+        for chunk, words, lowered_text in entries:
+            matched = query_terms & words
+            score = 0.0
+            for term in matched:
+                idf = math.log((total_chunks + 1) / (df.get(term, 0) + 1)) + 1.0
+                weight = 3.0 if term.startswith("id") else 1.0
+                score += weight * idf
+            if use_phrase and clean_phrase in lowered_text:
+                score += 4.0
+            if matched or (use_phrase and clean_phrase in lowered_text):
+                score += title_bonus
+            elif title_bonus and direct:
+                score += title_bonus
+            if score > 0 or direct:
+                evidence.append(SearchResult(
+                    chunk_id=chunk.chunk_id,
+                    source_id=key,
+                    title=title,
+                    content=chunk.text,
+                    score=score,
+                    source={
+                        "page": chunk.page,
+                        "sheet": chunk.sheet,
+                        "section": chunk.section,
+                        "url": f"https://drive.google.com/open?id={key}",
+                    },
+                ))
     evidence.sort(key=lambda item: -item.score)
-    # Give each matching document a chance before filling the remaining context.
+    # Give each matching document a chance before filling the remaining context (top 6 = lower token cost).
     first, remaining, seen = [], [], set()
     for item in evidence:
         (remaining if item.source_id in seen else first).append(item)
         seen.add(item.source_id)
-    return (first + remaining)[:8], failed
+    return (first + remaining)[:6], failed
 
 
 async def search_drive(question, context):

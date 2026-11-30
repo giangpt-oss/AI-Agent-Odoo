@@ -380,8 +380,8 @@ def test_purchase_create_preview_lists_all_filled_and_blank_fields():
     assert "- Nhà cung cấp: Pagani" in text
     assert "- Mã nhà cung cấp: PG-01" in text
     assert "- Tiền tệ: (mặc định Odoo)" in text
-    assert "- Ngày nhận hàng dự kiến: (chưa điền)" in text
-    assert "- Điều khoản thanh toán: (chưa điền)" in text
-    assert "- Ghi chú: (chưa điền)" in text
+    assert "- Ngày nhận hàng dự kiến: " in text and "(chưa điền)" not in text
+    assert "- Điều khoản thanh toán: " in text
+    assert "- Ghi chú: " in text
     assert "Máy kéo giãn ET800" in text
     assert "bấm Xác nhận" in text

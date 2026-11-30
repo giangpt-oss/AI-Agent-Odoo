@@ -631,7 +631,7 @@ async def test_exact_references_and_quantity_return_one_confirmation(quote_runti
     messages = await collector.collect({'pricelist_query': 'Bảng giá'}, context)
     preview = messages[0]
     assert 'Customer' in preview and 'Product' in preview
-    assert '- Tham chiếu khách hàng: (chưa điền)' in preview
+    assert '- Tham chiếu khách hàng: ' in preview and '(chưa điền)' not in preview
     saved = confirmations.get_confirmation(preview.confirmation_id)
     assert json.loads(saved['arguments_json']) == {'partner_id': 11, 'pricelist_id': 33,
         'validity_date': '2026-12-03', 'payment_term_id': 19, 'lines': [{'product_id': 22, 'quantity': 2}]}

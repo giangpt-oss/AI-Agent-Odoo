@@ -20,6 +20,34 @@ def state_prompt(draft):
     if candidate:
         return (f"Thông tin ‘{candidate['text']}’ trước đó chỉ là bảng giá, đúng không?"
                 '\nTrả lời Có hoặc Không.\n' + quote_details(draft))
+    is_completely_empty = (
+        not data.get('partner_id')
+        and not hints.get('customer_query')
+        and not data.get('pricelist_id')
+        and not data.get('validity_date')
+        and not data.get('payment_term_id')
+        and not lines
+        and not data.get('optional_fields')
+        and not data.get('note')
+    )
+    if is_completely_empty:
+        return (
+            "Báo giá nháp:\n"
+            "- Khách hàng: \n"
+            "- Bảng giá: \n"
+            "- Ngày hết hạn báo giá: \n"
+            "- Điều khoản thanh toán: \n"
+            "- Sản phẩm & số lượng: \n"
+            "- Tham chiếu khách hàng: \n"
+            "- Nhân viên sales: (mặc định Odoo)\n"
+            "- Bộ phận sales: (mặc định Odoo)\n"
+            "- Kho hàng: (mặc định Odoo)\n"
+            "- Ngày giao hàng: \n"
+            "- Thời gian bảo trì: \n"
+            "- Ghi chú: \n\n"
+            "Bạn vui lòng cung cấp thông tin để điền vào báo giá "
+            "(tối thiểu: khách hàng, bảng giá, ngày hết hạn, điều khoản thanh toán, sản phẩm và số lượng)."
+        )
     missing = []
     if not data.get('partner_id'):
         missing.append('chọn khách hàng từ Odoo' if hints.get('customer_query') else 'tên khách hàng')
@@ -62,15 +90,15 @@ def quote_details(draft):
     details = [
         '- Khách hàng: ' + str(hints.get('partner_label') or hints.get('customer_query') or data.get('partner_id') or 'chưa nhập'),
         '- Bảng giá: ' + str(hints.get('pricelist_label') or data.get('pricelist_id') or 'chưa chọn'),
-        '- Ngày hết hạn báo giá: ' + str(data.get('validity_date') or '(chưa điền)'),
+        '- Ngày hết hạn báo giá: ' + str(data.get('validity_date') or ''),
         '- Điều khoản thanh toán: ' + str(hints.get('payment_term_label') or hints.get('payment_term_query') or data.get('payment_term_id') or 'chưa chọn'),
-        '- Tham chiếu khách hàng: ' + _opt_display('client_order_ref', '(chưa điền)', 'client_order_ref'),
+        '- Tham chiếu khách hàng: ' + _opt_display('client_order_ref', '', 'client_order_ref'),
         '- Nhân viên sales: ' + _opt_display('user_id', '(mặc định Odoo)'),
         '- Bộ phận sales: ' + _opt_display('team_id', '(mặc định Odoo)'),
         '- Kho hàng: ' + _opt_display('warehouse_id', '(mặc định Odoo)'),
-        '- Ngày giao hàng: ' + _opt_display('commitment_date', '(chưa điền)'),
-        '- Thời gian bảo trì: ' + _opt_display('x_studio_thoi_gian_bao_tri', '(chưa điền)'),
-        '- Ghi chú: ' + str(data.get('note') or '(chưa điền)'),
+        '- Ngày giao hàng: ' + _opt_display('commitment_date', ''),
+        '- Thời gian bảo trì: ' + _opt_display('x_studio_thoi_gian_bao_tri', ''),
+        '- Ghi chú: ' + str(data.get('note') or ''),
     ]
     extra_direct = {
         'partner_invoice_id': 'Địa chỉ hóa đơn (ID)',

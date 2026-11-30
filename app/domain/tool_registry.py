@@ -375,11 +375,12 @@ def build_default_tool_registry() -> ToolRegistry:
             category="odoo",
             action_type="read",
             required_permission=None,
-            description="Tra cứu danh mục sản phẩm, mã SKU, giá bán niêm yết và số lượng tồn kho trên Odoo",
+            description="Tra cứu sản phẩm, mã SKU, giá bán và số lượng hàng tồn kho còn lại (qty_available) trên Odoo. Đặt in_stock_only=true khi hỏi kiểm tra tồn kho hiện tại / hàng còn trong kho.",
             parameter_schema={
                 "type": "object",
                 "properties": {
                     "count_only": {"type": "boolean", "description": "Đặt true nếu người dùng hỏi có bao nhiêu, tổng số lượng, đếm số bản ghi"},
+                    "in_stock_only": {"type": "boolean", "description": "Đặt true khi kiểm tra tồn kho hiện tại / chỉ xem sản phẩm đang còn hàng trong kho (qty_available > 0)"},
                     "query": {"type": "string", "description": "Tên hoặc mã sản phẩm/barcode cần tìm"},
                     "limit": {"type": "integer", "description": "Số lượng sản phẩm tối đa (mặc định 10)"},
                 },
@@ -434,7 +435,7 @@ def build_default_tool_registry() -> ToolRegistry:
             category="odoo",
             action_type="read",
             required_permission=None,
-            description="Tra cứu phiếu điều chuyển kho (nhập, xuất, nội bộ) hoặc số lượng tồn kho trên Odoo",
+            description="CHỈ dùng để tra cứu danh sách phiếu điều chuyển kho (nhập kho, xuất kho, giao hàng, chuyển kho nội bộ — stock.picking). KHÔNG dùng để xem số lượng hàng tồn kho còn lại (hãy dùng odoo.products.search).",
             parameter_schema={
                 "type": "object",
                 "properties": {

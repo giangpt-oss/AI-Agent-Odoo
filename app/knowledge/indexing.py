@@ -49,18 +49,55 @@ class ChunkingStrategy:
         return chunks
 
     @classmethod
+    def _extract_pdf_pages_fast(cls, path: str) -> Optional[list[str]]:
+        try:
+            import pypdfium2 as pdfium
+        except ImportError:
+            return None
+        try:
+            doc = pdfium.PdfDocument(path)
+            pages: list[str] = []
+            try:
+                for idx in range(len(doc)):
+                    page = doc[idx]
+                    textpage = page.get_textpage()
+                    try:
+                        pages.append(textpage.get_text_range() or "")
+                    finally:
+                        textpage.close()
+                        page.close()
+            finally:
+                doc.close()
+            if not any(p.strip() for p in pages):
+                return None
+            return pages
+        except Exception as exc:
+            logger.warning("rag_pypdfium2_fallback err=%s", type(exc).__name__)
+            return None
+
+    @classmethod
     def chunk_pdf(cls, path: str, source_id: str) -> List[KnowledgeChunk]:
         chunks = []
         empty_pages = []
-        with open(path, "rb") as file:
-            for page_number, page in enumerate(pypdf.PdfReader(file).pages, 1):
-                page_text = page.extract_text() or ""
+        fast_pages = cls._extract_pdf_pages_fast(path)
+        if fast_pages is not None:
+            for page_number, page_text in enumerate(fast_pages, 1):
                 if not page_text.strip():
                     empty_pages.append(page_number)
                 for chunk in cls.chunk_text(page_text, source_id):
                     chunk.page = str(page_number)
                     chunk.position = len(chunks)
                     chunks.append(chunk)
+        else:
+            with open(path, "rb") as file:
+                for page_number, page in enumerate(pypdf.PdfReader(file).pages, 1):
+                    page_text = page.extract_text() or ""
+                    if not page_text.strip():
+                        empty_pages.append(page_number)
+                    for chunk in cls.chunk_text(page_text, source_id):
+                        chunk.page = str(page_number)
+                        chunk.position = len(chunks)
+                        chunks.append(chunk)
         if empty_pages:
             logger.warning("rag_pdf_empty_pages count=%d", len(empty_pages))
             for chunk in chunks:

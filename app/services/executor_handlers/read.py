@@ -406,9 +406,45 @@ class ReadHandler:
             query = (params.get("query") or "").strip()
             limit = int(params.get("limit") or 10)
             count_only = bool(params.get("count_only"))
-            domain = []
+            in_stock_only = bool(params.get("in_stock_only"))
+            domain: list[Any] = []
+            if in_stock_only:
+                domain.append(("qty_available", ">", 0))
             if query:
-                domain = ["|", ("name", "ilike", query), ("default_code", "ilike", query)]
+                domain.extend(["|", ("name", "ilike", query), ("default_code", "ilike", query)])
+            if in_stock_only and not count_only:
+                items: list[dict[str, Any]] = []
+                total_count: int | None = None
+                page_size = 50
+                offset = 0
+                while offset < 500:
+                    res = await self.gateway_client.query_odoo(
+                        user_id=context.user_id,
+                        model="product.product",
+                        domain=domain,
+                        limit=page_size,
+                        offset=offset,
+                        count_only=False,
+                    )
+                    err = self._handle_odoo_query_error(res, "tồn kho")
+                    if err:
+                        return err
+                    page_items = res.get("items", [])
+                    if total_count is None:
+                        total_count = res.get("total_count", len(page_items))
+                    items.extend(page_items)
+                    if len(page_items) < page_size or len(items) >= (total_count or 0):
+                        break
+                    offset += page_size
+                total_count = total_count if total_count is not None else len(items)
+                self.conversation_history_store.set_last_read_data(
+                    context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.products", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                self.conversation_history_store.set_last_read_data(
+                    context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo_last_count",
+                    {"category": "odoo.products", "total_count": total_count, "query": query, "model": "product.product"},
+                    database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                return self._format_odoo_stock_list(items, query, total_count=total_count)
+
             res = await self.gateway_client.query_odoo(
                 user_id=context.user_id,
                 model="product.product",
@@ -833,6 +869,44 @@ class ReadHandler:
             kind = "🏢 Công ty" if it.get("is_company") else "👤 Cá nhân"
             lines.append(f"• `{it.get('id')}`: **{name}** ({kind}){email}{phone}{city}")
         return "\n".join(lines)
+
+    def _format_odoo_stock_list(self, items: list[dict[str, Any]], query: str = "", total_count: int | None = None) -> list[str]:
+        if not items:
+            return [f"Không có sản phẩm nào còn tồn kho khớp với '{query}'." if query else "Hiện không có sản phẩm nào còn tồn kho trên Odoo."]
+
+        count = total_count if total_count is not None else len(items)
+        header = (
+            f"📦 Tồn kho hiện tại cho '{query}' ({count:,} sản phẩm còn hàng):"
+            if query
+            else f"📦 Tồn kho hiện tại ({count:,} sản phẩm còn hàng):"
+        )
+        rows: list[str] = []
+        for it in items:
+            name = str(it.get("name") or "").strip()
+            qty = it.get("qty_available")
+            if isinstance(qty, float) and qty.is_integer():
+                qty_str = f"{int(qty):,}"
+            elif isinstance(qty, (int, float)):
+                qty_str = f"{qty:,.2f}".rstrip("0").rstrip(".")
+            else:
+                qty_str = str(qty if qty is not None else 0)
+            uom = f" {self._display_val(it.get('uom_id'))}" if it.get("uom_id") else ""
+            rows.append(f"- {name} - {qty_str}{uom}")
+
+        chunks: list[str] = []
+        current_lines = [header]
+        current_len = len(header)
+        for row in rows:
+            if current_len + len(row) + 1 > 3800 and len(current_lines) > 1:
+                chunks.append("\n".join(current_lines))
+                current_lines = [row]
+                current_len = len(row)
+            else:
+                current_lines.append(row)
+                current_len += len(row) + 1
+        if current_lines:
+            chunks.append("\n".join(current_lines))
+        return chunks
 
     def _format_odoo_products(self, items: list[dict[str, Any]], query: str = "", total_count: int | None = None, count_only: bool = False) -> str:
         if count_only:

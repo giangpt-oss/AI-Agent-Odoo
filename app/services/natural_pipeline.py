@@ -77,6 +77,30 @@ class NaturalPipeline:
 
             recent_history = (session_context or {}).get("history") or []
             recent_last_read = (session_context or {}).get("last_read")
+            if (
+                not active
+                and re.search(r"\b(?:tồn kho|ton kho|còn trong kho|con trong kho|hàng tồn|hang ton)\b", lower)
+                and not re.search(r"\b(?:báo cáo|bao cao|xuất file|xuat file|excel|word|phiếu|phieu|nhập kho|nhap kho|xuất kho|xuat kho|chuyển kho|chuyen kho|kiểm kê|kiem ke)\b", lower)
+            ):
+                q_clean = re.sub(
+                    r"\b(?:cho tôi biết|cho mình biết|cho em biết|hãy|giúp tôi|kiểm tra|xem|tra cứu|liệt kê|danh sách|tất cả|toàn bộ|"
+                    r"các|những|một số|sản phẩm|mặt hàng|hàng hóa|hàng tồn|tồn kho|còn hàng|còn trong kho|trong kho|ở kho|"
+                    r"hiện tại|hiện nay|bây giờ|đang có|còn lại|còn|là|bao nhiêu|số lượng|của|trên odoo|odoo|nhé|nha|ạ|đi|không)\b",
+                    " ",
+                    lower,
+                )
+                q_clean = re.sub(r"[^\wÀ-ỹ\-./]+", " ", q_clean).strip()
+                if q_clean:
+                    return IntentAnalysisResult(
+                        intent_type=IntentType.READ,
+                        tool_name="odoo.products.search",
+                        parameters={"query": q_clean, "in_stock_only": False},
+                    )
+                return IntentAnalysisResult(
+                    intent_type=IntentType.READ,
+                    tool_name="odoo.products.search",
+                    parameters={"in_stock_only": True},
+                )
             if stock_act := interpret_stock_flow(clean_text, history=recent_history):
                 return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.stock_flow', parameters=stock_act)
             if stock_act := interpret_stock_create(clean_text):
@@ -1668,8 +1692,11 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
             )
 
         if any(w in lower for w in ["sản phẩm", "tồn kho", "mặt hàng", "hàng hóa", "giá bán", "sku"]) and not any(w in lower for w in ["phiếu kho", "điều chuyển"]):
-            m_q = re.sub(r"(?:tìm|tra cứu|xem|kiểm tra|danh mục|hiện tại|đang có|có|tổng số|bao nhiêu|số lượng)?\s*(?:sản phẩm|tồn kho|mặt hàng|hàng hóa)?", "", lower).strip()
-            params = {}
+            m_q = re.sub(r"\b(?:cho tôi biết|tìm|tra cứu|xem|kiểm tra|liệt kê|danh sách|danh mục|tất cả|toàn bộ|các|những|hiện tại|đang có|có|tổng số|bao nhiêu|số lượng|sản phẩm|tồn kho|mặt hàng|hàng hóa)\b", " ", lower)
+            m_q = re.sub(r"\s+", " ", m_q).strip()
+            params: dict[str, Any] = {}
+            if "tồn kho" in lower and not m_q:
+                params["in_stock_only"] = True
             if is_count_query:
                 params["count_only"] = True
             if len(m_q) > 1 and m_q not in ["không", "nào", "gì"]:
