@@ -133,12 +133,99 @@ def _pricelist_reply(text, draft):
     return candidate
 
 
+def _parse_multiline_quote_reply(text: str, draft: dict) -> dict | None:
+    """Parse multi-line replies into quotation draft updates (e.g. Customer / Product / Qty on separate lines)."""
+    if '\n' not in text or draft.get('draft_type') != 'quotation':
+        return None
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(raw_lines) < 2:
+        return None
+
+    from app.business.purchase_local import _parse_product_segments, parse_price_value, parse_purchase_date
+
+    data = draft.get('quotation_data') or {}
+    has_customer = bool(data.get('partner_id'))
+    result: dict = {'action': 'update'}
+    parsed_lines: list[dict] = []
+    non_product: list[str] = []
+
+    for ln in raw_lines:
+        m_cust = re.match(r'^(?:khách hàng|khách|kh)\s*[:\-]?\s*(.+)$', ln, re.I)
+        if m_cust:
+            result['customer_query'] = m_cust[1].strip(' ,;.')
+            continue
+        m_pl = re.match(r'^(?:bảng giá|bang gia)\s*[:\-]?\s*(.+)$', ln, re.I)
+        if m_pl:
+            result['pricelist_query'] = m_pl[1].strip(' ,;.')
+            continue
+        m_val = re.match(r'^(?:ngày hết hạn(?:\s+báo giá)?|hạn báo giá|hiệu lực(?:\s+đến)?)\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{1,2}-\d{1,2})$', ln, re.I)
+        if m_val:
+            dt = parse_purchase_date(m_val[1])
+            if dt:
+                result['validity_date'] = dt
+                continue
+        m_note = re.match(r'^ghi chú\s*[:\-]?\s*(.+)$', ln, re.I)
+        if m_note:
+            result['note'] = m_note[1].strip()
+            continue
+        term_val, term_rest = _extract_payment_term_phrase(ln, draft)
+        if term_val and not term_rest:
+            result['payment_term_query'] = term_val
+            continue
+
+        m_qty_only = re.fullmatch(
+            r'(?:số lượng|so luong|sl)\s*[:\-]?\s*(?P<qty>\d+(?:[.,]\d+)?)'
+            r'(?:\s*(?:cái|chiếc|bộ|hộp|thùng|con|máy|kg|g|lít|mét|m|cây|cuộn|túi|gói|chai|lon|bịch|tấm|đơn vị))?'
+            r'(?:[,;\s]+(?:đơn\s*giá|giá)\s*[:\-]?\s*(?P<price>\d[\d.,]*(?:\s*(?:k|tr|triệu|trieu|vnd|vnđ|đ))?))?',
+            ln, re.I,
+        )
+        if m_qty_only and non_product:
+            prev_prod = re.sub(r'^(?:sản phẩm|sp)\s*[:\-]?\s*', '', non_product.pop(), flags=re.I).strip(' -–—:;,.\u2022')
+            qty_val = float(m_qty_only['qty'].replace(',', '.'))
+            if prev_prod and qty_val > 0:
+                item: dict = {'line_index': len(parsed_lines) + 1, 'product_query': prev_prod, 'quantity': qty_val}
+                if m_qty_only['price']:
+                    p_val = parse_price_value(m_qty_only['price'])
+                    if p_val is not None:
+                        item['price_unit'] = p_val
+                parsed_lines.append(item)
+                continue
+
+        segs = _parse_product_segments(ln)
+        if segs:
+            for s in segs:
+                if s.get('product_query') and s.get('quantity'):
+                    item = {'line_index': len(parsed_lines) + 1, 'product_query': s['product_query'], 'quantity': s['quantity']}
+                    if s.get('price_unit') is not None:
+                        item['price_unit'] = s['price_unit']
+                    parsed_lines.append(item)
+            continue
+
+        non_product.append(ln)
+
+    if not has_customer and 'customer_query' not in result and non_product:
+        result['customer_query'] = non_product[0]
+    if parsed_lines:
+        if len(parsed_lines) == 1:
+            result['product_query'] = parsed_lines[0]['product_query']
+            result['quantity'] = parsed_lines[0]['quantity']
+            if 'price_unit' in parsed_lines[0]:
+                result['price_unit'] = parsed_lines[0]['price_unit']
+        else:
+            result['line_updates'] = parsed_lines
+    return result if len(result) > 1 else None
+
+
 def interpret(text, draft, session=None):
     text = text.strip().rstrip('.!?').strip()
     lower = text.casefold()
     names = re.findall(r'\bS\d{3,}\b', text, re.I)
     if re.fullmatch(r'(?:gửi|lấy|xuất|tải)(?: lại)? (?:file )?pdf(?: báo giá)?\s+S\d{3,}', lower, re.I):
         return {'action': 'retry_pdf', 'quotation_name': names[0].upper()}
+    if draft.get('draft_type') == 'quotation' and '\n' in text:
+        multi = _parse_multiline_quote_reply(text, draft)
+        if multi:
+            return multi
     if draft.get('draft_type') == 'quotation' and re.fullmatch(
             r'(?:gửi|lấy|xuất|tải)(?: lại)? (?:file )?pdf(?: báo giá)?(?: này)?', lower):
         return {'action': 'retry_pdf'}

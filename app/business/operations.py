@@ -702,7 +702,19 @@ async def prepare_purchase_draft(params, context):
     ):
         draft = {'draft_type': 'business', 'business_action': 'business.purchases.create', 'business_data': data, 'draft_id': None, 'version': 1, 'updated_at': time.time()}
         store.set_active_draft(context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft, database=context.database)
-        return ['Để tạo RFQ mua hàng, bạn vui lòng cung cấp:\n• Nhà cung cấp\n• Sản phẩm và số lượng (có thể kèm đơn giá, ngày nhận dự kiến, điều khoản thanh toán hoặc ghi chú)\nChưa thay đổi Odoo.']
+        return [
+            'Đơn mua hàng nháp:\n'
+            '- Nhà cung cấp: \n'
+            '- Mã nhà cung cấp: \n'
+            '- Tiền tệ: (mặc định Odoo)\n'
+            '- Hạn đặt hàng: (mặc định Odoo)\n'
+            '- Ngày nhận hàng dự kiến: \n'
+            '- Giao hàng đến: (mặc định Odoo)\n'
+            '- Điều khoản thanh toán: \n'
+            '- Ghi chú: \n'
+            '- Sản phẩm & số lượng: \n\n'
+            'Bạn vui lòng cung cấp thông tin để điền vào đơn mua (tối thiểu: nhà cung cấp, sản phẩm và số lượng).'
+        ]
 
     if mode == 'update' and (revise_qty is not None or revise_price is not None) and saved.get('lines') and not lines:
         revised = copy.deepcopy(saved['lines'])
@@ -946,7 +958,16 @@ async def prepare_stock_draft(params, context):
         draft_data = {**data, 'values': header_values}
         draft = {'draft_type': 'business', 'business_action': 'business.stock.create', 'business_data': draft_data, 'draft_id': None, 'version': 1, 'updated_at': time.time()}
         store.set_active_draft(context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft, database=context.database)
-        return [f'Để tạo {op_label}, bạn vui lòng cung cấp:\n• Đối tác (khách hàng / nhà cung cấp)\n• Sản phẩm và số lượng (có thể kèm ngày giao dự kiến, chứng từ gốc hoặc ghi chú)\nChưa thay đổi Odoo.']
+        title = op_label[0].upper() + op_label[1:]
+        return [
+            f'{title} nháp:\n'
+            '- Đối tác: \n'
+            '- Ngày dự kiến: (mặc định Odoo)\n'
+            '- Chứng từ gốc: \n'
+            '- Ghi chú: \n'
+            '- Sản phẩm & số lượng: \n\n'
+            f'Bạn vui lòng cung cấp thông tin để điền vào {op_label} (tối thiểu: đối tác, sản phẩm và số lượng).'
+        ]
 
     if mode == 'update' and revise_qty is not None and float(revise_qty) > 0 and saved.get('lines') and not lines:
         revised = copy.deepcopy(saved['lines'])
@@ -1022,24 +1043,24 @@ def invalidate(context, draft):
 
 
 _PURCHASE_CREATE_FIELDS: tuple[tuple[str, str, str], ...] = (
-    ('partner_id', 'Nhà cung cấp', '(chưa điền)'),
-    ('partner_ref', 'Mã nhà cung cấp', '(chưa điền)'),
+    ('partner_id', 'Nhà cung cấp', ''),
+    ('partner_ref', 'Mã nhà cung cấp', ''),
     ('currency_id', 'Tiền tệ', '(mặc định Odoo)'),
     ('date_order', 'Hạn đặt hàng', '(mặc định Odoo)'),
-    ('date_planned', 'Ngày nhận hàng dự kiến', '(chưa điền)'),
+    ('date_planned', 'Ngày nhận hàng dự kiến', ''),
     ('picking_type_id', 'Giao hàng đến', '(mặc định Odoo)'),
-    ('payment_term_id', 'Điều khoản thanh toán', '(chưa điền)'),
-    ('notes', 'Ghi chú', '(chưa điền)'),
+    ('payment_term_id', 'Điều khoản thanh toán', ''),
+    ('notes', 'Ghi chú', ''),
 )
 
 _STOCK_CREATE_FIELDS: tuple[tuple[str, str, str], ...] = (
     ('picking_type_id', 'Loại phiếu kho', '(mặc định Odoo)'),
-    ('partner_id', 'Đối tác', '(chưa điền)'),
+    ('partner_id', 'Đối tác', ''),
     ('location_id', 'Vị trí nguồn', '(mặc định Odoo)'),
     ('location_dest_id', 'Vị trí đích', '(mặc định Odoo)'),
     ('scheduled_date', 'Ngày dự kiến', '(mặc định Odoo)'),
-    ('origin', 'Chứng từ gốc', '(chưa điền)'),
-    ('note', 'Ghi chú', '(chưa điền)'),
+    ('origin', 'Chứng từ gốc', ''),
+    ('note', 'Ghi chú', ''),
 )
 
 
