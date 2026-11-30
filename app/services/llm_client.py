@@ -31,6 +31,8 @@ last_llm_metrics: ContextVar[Optional[LLMCallMetrics]] = ContextVar("last_llm_me
 _client_lock = threading.Lock()
 _gemini_clients: dict[tuple[str, int], Any] = {}
 _openai_clients: dict[tuple[str, str, int], Any] = {}
+_provider_cooldown_until: dict[str, float] = {}
+_PROVIDER_COOLDOWN_SECONDS = 90.0
 
 
 def _get_gemini_client(api_key: str, timeout_ms: int):
@@ -95,7 +97,11 @@ def _available_providers(settings) -> list[str]:
     for p, ok in (("gemini", has_gemini), ("groq", has_groq), ("openai", has_openai)):
         if ok and p not in order:
             order.append(p)
-    return order
+    # Deprioritize providers currently in cooldown after repeated timeout/429/504
+    now = time.time()
+    healthy = [p for p in order if _provider_cooldown_until.get(p, 0.0) <= now]
+    cooling = [p for p in order if _provider_cooldown_until.get(p, 0.0) > now]
+    return healthy + cooling
 
 
 _GEMINI_FSA_STRIP_KEYS = frozenset({
@@ -162,7 +168,7 @@ async def _invoke_provider(
         if "gemini" in model.lower():
             model = "openai/gpt-oss-120b" if provider == "groq" else "gpt-4o-mini"
 
-        def _sync_oai():
+        def _sync_oai(chosen_model: str):
             client = _get_openai_client(api_key, base_url, timeout_s)
             content_prompt = prompt
             if response_schema:
@@ -172,7 +178,7 @@ async def _invoke_provider(
                     + json.dumps(response_schema, ensure_ascii=False)
                 )
             kwargs: dict[str, Any] = {
-                "model": model,
+                "model": chosen_model,
                 "messages": [{"role": "user", "content": content_prompt}],
                 "temperature": 0.1,
             }
@@ -186,10 +192,20 @@ async def _invoke_provider(
                 int(getattr(usage, "completion_tokens", 0) or 0),
             )
 
-        text, p_tok, o_tok = await asyncio.wait_for(asyncio.to_thread(_sync_oai), timeout=timeout_s)
+        used_model = model
+        try:
+            text, p_tok, o_tok = await asyncio.wait_for(asyncio.to_thread(_sync_oai, used_model), timeout=timeout_s)
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            if provider == "groq" and status_code in (404, 413, 429) and used_model != "openai/gpt-oss-20b":
+                used_model = "openai/gpt-oss-20b"
+                logger.warning("groq_model_fallback from=%s to=%s status=%s", model, used_model, status_code)
+                text, p_tok, o_tok = await asyncio.wait_for(asyncio.to_thread(_sync_oai, used_model), timeout=timeout_s)
+            else:
+                raise
         metrics = LLMCallMetrics(
             provider=provider,
-            model=model,
+            model=used_model,
             latency_ms=(time.perf_counter() - t0) * 1000,
             prompt_tokens=p_tok,
             output_tokens=o_tok,
@@ -278,9 +294,10 @@ async def generate_json(
         if idx > 0 and remaining < 2.5:
             break
         attempt_timeout = max(2.0, remaining)
-        if idx == 0 and has_failover and eff_timeout >= 16.0:
+        if idx == 0 and has_failover and eff_timeout >= 6.0:
             # Reserve time for secondary provider failover if primary hangs/times out
-            attempt_timeout = min(attempt_timeout, max(10.0, eff_timeout - 7.0))
+            reserve = 7.0 if eff_timeout >= 16.0 else 3.5
+            attempt_timeout = min(attempt_timeout, max(3.5, eff_timeout - reserve))
         try:
             text, metrics = await _invoke_provider(
                 provider,
@@ -305,11 +322,13 @@ async def generate_json(
         except Exception as exc:
             last_exc = exc
             if idx == 0 and len(providers) > 1 and _is_failover_error(exc):
+                _provider_cooldown_until[provider] = time.time() + _PROVIDER_COOLDOWN_SECONDS
                 logger.warning(
-                    "llm_failover from=%s to=%s reason=%s",
+                    "llm_failover from=%s to=%s reason=%s cooldown=%.0fs",
                     provider,
                     providers[1],
                     type(exc).__name__,
+                    _PROVIDER_COOLDOWN_SECONDS,
                 )
                 continue
             raise
