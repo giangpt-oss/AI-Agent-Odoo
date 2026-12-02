@@ -152,7 +152,15 @@ class ChunkingStrategy:
             for number, record in enumerate(frame.itertuples(index=False, name=None), 2):
                 row = csv_line(record)
                 if len(header) + len(row) > limit:
-                    raise ValueError("Spreadsheet record exceeds configured chunk size")
+                    flush(number - 1)
+                    rows.clear()
+                    for sub in cls.chunk_text(header + row, source_id):
+                        sub.sheet = sheet_name
+                        sub.section = f"Row {number}"
+                        sub.position = len(chunks)
+                        chunks.append(sub)
+                    start, length = number + 1, len(header)
+                    continue
                 if length + len(row) > limit:
                     flush(number - 1)
                     rows.clear()
@@ -162,7 +170,30 @@ class ChunkingStrategy:
             flush(len(frame) + 1)
 
         if path.lower().endswith(".csv"):
-            add_sheet("CSV", pd.read_csv(path, dtype=str, keep_default_na=False, skip_blank_lines=False))
+            raw_bytes = Path(path).read_bytes()
+            text = None
+            for enc in ("utf-8-sig", "utf-8", "cp1258", "latin-1"):
+                try:
+                    text = raw_bytes.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            text = text if text is not None else raw_bytes.decode("utf-8", errors="replace")
+            sample = text[:4096]
+            delimiter = ","
+            try:
+                dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+                delimiter = dialect.delimiter
+            except csv.Error:
+                pass
+            parsed_rows = [r for r in csv.reader(io.StringIO(text), delimiter=delimiter) if any(cell.strip() for cell in r)]
+            if not parsed_rows:
+                return []
+            width = max(len(r) for r in parsed_rows)
+            norm_rows = [r + [""] * (width - len(r)) for r in parsed_rows]
+            cols = [c.strip() or f"Col_{i+1}" for i, c in enumerate(norm_rows[0])]
+            frame = pd.DataFrame(norm_rows[1:] if len(norm_rows) > 1 else [norm_rows[0]], columns=cols)
+            add_sheet("CSV", frame)
         else:
             with pd.ExcelFile(path) as workbook:
                 for sheet_name in workbook.sheet_names:

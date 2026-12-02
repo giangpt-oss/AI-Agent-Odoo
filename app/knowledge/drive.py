@@ -29,7 +29,11 @@ from app.services.turn_trace import measure_stage
 FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}\Z")
 KINDS = {".pdf": SourceType.PDF, ".docx": SourceType.DOCX, ".xlsx": SourceType.SPREADSHEET,
          ".csv": SourceType.SPREADSHEET, ".txt": SourceType.DOCUMENT, ".md": SourceType.DOCUMENT}
-STOPWORDS = set("cho tôi hỏi vui lòng hãy giúp mình biết là gì như thế nào về của trong có được không và theo từ ra ở các một những để với này đó tôi muốn đọc tệp tài liệu file drive google the a an what is how to of in for".split())
+STOPWORDS = set(
+    "cho tôi hỏi vui lòng hãy giúp mình biết là gì như thế nào về của trong có được không và theo từ ra ở các một những để với này đó tôi muốn đọc tệp tài liệu file drive google "
+    "bao nhiêu đến thì gồm nào cần phải nên sẽ đang đã khoảng xem nhé nha ạ hay hoặc vì tại sao khi mà nhưng vẫn còn "
+    "the a an what is how to of in for".split()
+)
 INDEXED_DRIVE_FORMAT = "indexed_drive_v1"
 LINK_CHANGED_MESSAGE = "Liên kết Google Drive đã thay đổi. Hãy gửi lại câu hỏi để tra cứu trên tài khoản hiện tại."
 INDEXED_STATUS_MESSAGES = {
@@ -64,7 +68,7 @@ def drive_reference(question):
 
 def drive_query_terms(question: str) -> tuple[str, list[str]]:
     clean = re.sub(r"https?://[^\s<>]+", "", question).strip()
-    words = re.findall(r"[^\W_]+(?:[-./_][^\W_]+)*", clean.casefold())
+    words = re.findall(r"[A-Za-z][+-]|[^\W_]+(?:[-./_][^\W_]+)*", clean.casefold())
     terms = list(dict.fromkeys(word for word in words if len(word) >= 2 and word not in STOPWORDS))[:8]
     return clean, terms
 
@@ -164,6 +168,8 @@ def extract_evidence(files, question, *, direct=False):
                 for term in query_terms & words:
                     df[term] = df.get(term, 0) + 1
 
+    # Preserve short grade/code tokens (e.g. "b+", "a-") that sparse_terms strips
+    special_tokens = [tok for tok in re.findall(r"[A-Za-z][+-]", (question or "").casefold())]
     evidence: list[SearchResult] = []
     for key, title, title_terms, entries in parsed_files:
         title_bonus = float(len(query_terms & title_terms))
@@ -174,6 +180,9 @@ def extract_evidence(files, question, *, direct=False):
                 idf = math.log((total_chunks + 1) / (df.get(term, 0) + 1)) + 1.0
                 weight = 3.0 if term.startswith("id") else 1.0
                 score += weight * idf
+            for tok in special_tokens:
+                if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", lowered_text):
+                    score += 5.0
             if use_phrase and clean_phrase in lowered_text:
                 score += 4.0
             if matched or (use_phrase and clean_phrase in lowered_text):

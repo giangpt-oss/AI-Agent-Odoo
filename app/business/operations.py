@@ -318,19 +318,42 @@ async def read(tool, params, context):
         if action == 'business.stock.validate':
             move_lines = row.get('move_lines') or []
             moves = row.get('moves') or []
+            moves_by_id = {m.get('id'): m for m in moves if m.get('id')}
+            user_lines = params.get('lines')
             exec_lines = []
-            if move_lines:
+            missing_prompts = []
+
+            if isinstance(user_lines, list) and user_lines:
+                for item in user_lines:
+                    if not isinstance(item, dict) or item.get('quantity') is None:
+                        missing_prompts.append('Thiếu số lượng thực tế cho một dòng hàng.')
+                        continue
+                    qty_val = float(item['quantity'])
+                    entry: dict = {'quantity': qty_val}
+                    if item.get('id'):
+                        entry['id'] = item['id']
+                    elif item.get('move_id'):
+                        entry['move_id'] = item['move_id']
+                    if item.get('lot_id'):
+                        entry['lot_id'] = item['lot_id']
+                    exec_lines.append(entry)
+            elif move_lines:
                 for ml in move_lines:
                     qty = ml.get('quantity')
-                    if not qty:
-                        qty = ml.get('qty_done') or 0
-                    if not qty:
-                        # Fallback to parent move demand quantity
+                    if qty is None:
+                        qty = ml.get('qty_done')
+                    if qty is None:
+                        prod = ml.get('product_id')
+                        prod_name = prod[1] if isinstance(prod, list) and len(prod) > 1 else str(prod or '')
                         m_ref = ml.get('move_id')
                         mid = m_ref[0] if isinstance(m_ref, list) and m_ref else m_ref
-                        parent_m = next((m for m in moves if m.get('id') == mid), None)
-                        qty = (parent_m or {}).get('product_uom_qty') or 0
-                    entry: dict = {'id': ml['id'], 'quantity': float(qty)}
+                        parent_m = moves_by_id.get(mid) or {}
+                        uom = parent_m.get('product_uom')
+                        uom_name = uom[1] if isinstance(uom, list) and len(uom) > 1 else ''
+                        demand = parent_m.get('product_uom_qty')
+                        missing_prompts.append(f"- Dòng #{ml['id']} ({prod_name}, nhu cầu lệnh: {demand} {uom_name})".strip())
+                        continue
+                    entry = {'id': ml['id'], 'quantity': float(qty)}
                     lot = ml.get('lot_id')
                     if isinstance(lot, list) and lot:
                         entry['lot_id'] = lot[0]
@@ -339,12 +362,45 @@ async def read(tool, params, context):
                 for mv in moves:
                     if mv.get('state') in ('done', 'cancel'):
                         continue
-                    qty = mv.get('product_uom_qty') or mv.get('quantity') or 0
-                    exec_lines.append({'move_id': mv['id'], 'quantity': float(qty)})
+                    prod = mv.get('product_id')
+                    prod_name = prod[1] if isinstance(prod, list) and len(prod) > 1 else str(prod or '')
+                    uom = mv.get('product_uom')
+                    uom_name = uom[1] if isinstance(uom, list) and len(uom) > 1 else ''
+                    missing_prompts.append(f"- Lệnh #{mv['id']} ({prod_name}, nhu cầu: {mv.get('product_uom_qty')} {uom_name})".strip())
+
+            if missing_prompts:
+                return [
+                    f"Phiếu {name} chưa có số lượng thực tế cho từng dòng hàng. Vui lòng cung cấp số lượng thực tế (kể cả 0 nếu không giao/nhận) cho:\n"
+                    + "\n".join(missing_prompts)
+                ]
             if not exec_lines:
                 return [f'Phiếu {name} không có dòng hàng cần thực hiện.']
+
+            # Validate per-move totals against demand to detect partial delivery and require explicit backorder choice.
+            ml_to_move = {}
+            for ml in move_lines:
+                m_ref = ml.get('move_id')
+                mid = m_ref[0] if isinstance(m_ref, list) and m_ref else m_ref
+                if ml.get('id') and mid:
+                    ml_to_move[ml['id']] = mid
+            move_totals: dict[int, float] = {}
+            for entry in exec_lines:
+                mid = entry.get('move_id') or ml_to_move.get(entry.get('id'))
+                if mid:
+                    move_totals[mid] = move_totals.get(mid, 0.0) + float(entry['quantity'])
+            is_partial = any(
+                move_totals.get(mid, 0.0) < float(mv.get('product_uom_qty') or 0)
+                for mid, mv in moves_by_id.items()
+                if mv.get('state') not in ('done', 'cancel')
+            )
+            backorder_choice = params.get('backorder')
+            if is_partial and backorder_choice not in ('create', 'cancel'):
+                return [
+                    f"Phiếu {name} đang giao/nhận một phần so với nhu cầu. "
+                    "Vui lòng chọn cách xử lý phần còn lại (backorder): 'create' (tạo phiếu phần còn lại) hoặc 'cancel' (không tạo phần còn lại)."
+                ]
             data['lines'] = exec_lines
-            data['options'] = {'backorder': params.get('backorder') or 'create'}
+            data['options'] = {'backorder': backorder_choice or 'create'}
         elif action == 'business.stock.return':
             moves = [mv for mv in (row.get('moves') or []) if mv.get('state') == 'done']
             if not moves:
@@ -355,9 +411,14 @@ async def read(tool, params, context):
                 return [f'Không xác định được vị trí trả hàng cho phiếu {name}.']
             ret_lines = []
             for mv in moves:
-                qty = mv.get('quantity') or mv.get('product_uom_qty') or 0
+                if mv.get('returnable_quantity') is not None:
+                    qty = float(mv['returnable_quantity'])
+                else:
+                    done_qty = mv.get('quantity') if mv.get('quantity') is not None else (mv.get('product_uom_qty') or 0)
+                    returned = float(mv.get('returned_quantity') or 0)
+                    qty = max(0.0, float(done_qty) - returned)
                 if qty > 0:
-                    ret_lines.append({'move_id': mv['id'], 'quantity': float(qty)})
+                    ret_lines.append({'move_id': mv['id'], 'quantity': qty})
             if not ret_lines:
                 return [f'Phiếu {name} không còn số lượng có thể trả hàng.']
             data['lines'] = ret_lines
