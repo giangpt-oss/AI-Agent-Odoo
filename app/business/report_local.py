@@ -17,13 +17,27 @@ def interpret(text, session, today):
     if previous.get('report_id') and output_format and value in {'xuất lại', 'gửi lại', 'đổi sang', 'cho tôi'}:
         return ('reports.file', {'output_format': output_format})
     emp_report = re.fullmatch(
-        r'(?:(?:cho tôi|tạo|lập|viết|xuất|lấy|xem)(?: cho tôi)? )?báo cáo (?:công việc|hoạt động|hiệu suất|tuần)(?: tuần)?(?: của)?(?: nhân viên)?(?:\s+(.+))?',
-        value
+        r'(?:(?:cho tôi|cho mình|hãy|giúp tôi)\s+)?(?:(?:tạo|lập|viết|xuất|lấy|xem)(?:\s+cho tôi)?\s+)?'
+        r'báo cáo (?:công việc|hoạt động|hiệu suất|tuần)(?:\s+tuần)?(?:\s+(này|trước|vừa rồi|gần nhất|hiện tại))?'
+        r'(?:\s+của)?(?:\s+nhân viên)?(?:\s+(.+))?',
+        value,
     )
     if emp_report:
-        emp_name = (emp_report[1] or '').strip()
+        from datetime import timedelta
+        period_word = (emp_report[1] or '').strip()
+        emp_name = (emp_report[2] or '').strip()
         params = {'report_type': 'employee_weekly'}
-        if emp_name and emp_name not in {'này', 'vừa rồi', 'gần nhất', 'hiện tại', 'hiện trạng'}:
+        if period_word == 'này':
+            monday = today - timedelta(days=today.weekday())
+            params['date_from'] = monday.isoformat()
+            params['date_to'] = today.isoformat()
+        elif period_word in {'trước', 'vừa rồi'}:
+            this_monday = today - timedelta(days=today.weekday())
+            last_monday = this_monday - timedelta(days=7)
+            last_sunday = this_monday - timedelta(days=1)
+            params['date_from'] = last_monday.isoformat()
+            params['date_to'] = last_sunday.isoformat()
+        if emp_name and emp_name not in {'này', 'trước', 'vừa rồi', 'gần nhất', 'hiện tại', 'hiện trạng', 'của tôi', 'tôi'}:
             params['employee_name'] = emp_name
         if output_format:
             params['output_format'] = output_format

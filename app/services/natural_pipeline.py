@@ -77,6 +77,33 @@ class NaturalPipeline:
 
             recent_history = (session_context or {}).get("history") or []
             recent_last_read = (session_context or {}).get("last_read")
+            if not active and ("drive.google.com" in lower or "docs.google.com" in lower):
+                from app.knowledge.drive import drive_reference
+                link_file_id, _ = drive_reference(clean_text)
+                is_write_link = bool(re.search(
+                    r"\b(?:sửa|chỉnh sửa|cập nhật|thêm đoạn|chèn|xóa|xoá|chia sẻ|share|đổi tên|di chuyển|gửi mail|gửi email)\b",
+                    lower,
+                ))
+                if link_file_id and not is_write_link:
+                    non_url = re.sub(r"https?://[^\s<>]+", "", clean_text).strip()
+                    rag_q = clean_text
+                    if not non_url:
+                        prev_q = next(
+                            (
+                                str(t.get("content") or "").strip()
+                                for t in reversed(recent_history[-4:])
+                                if t.get("role") == "user"
+                                and str(t.get("content") or "").strip()
+                                and "http" not in str(t.get("content") or "")
+                            ),
+                            "",
+                        )
+                        rag_q = f"{prev_q} {clean_text}".strip() if prev_q else f"Tóm tắt nội dung tài liệu {clean_text}"
+                    return IntentAnalysisResult(
+                        intent_type=IntentType.READ,
+                        tool_name="knowledge.query",
+                        parameters={"query": rag_q},
+                    )
             if (
                 not active
                 and re.search(r"\b(?:tồn kho|ton kho|còn trong kho|con trong kho|hàng tồn|hang ton)\b", lower)
@@ -1399,10 +1426,12 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                 isinstance(data, dict)
                 and str(data.get("intent_type") or "").lower() == "read"
                 and not data.get("tool_name")
-                and isinstance(data.get("parameters"), dict)
-                and "query" in data["parameters"]
             ):
                 data["tool_name"] = "knowledge.query"
+                params = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
+                if not params.get("query"):
+                    params["query"] = text
+                data["parameters"] = params
             intent = IntentAnalysisResult.model_validate(data)
             # Chuẩn hóa tên tool nếu LLM tự thêm tiền tố 'odoo.' (vd: odoo.sales.quotation.collect -> sales.quotation.collect)
             if intent.tool_name and not self.registry.get_tool(intent.tool_name) and intent.tool_name.startswith("odoo."):

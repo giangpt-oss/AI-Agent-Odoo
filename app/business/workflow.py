@@ -1,6 +1,7 @@
 """Durable conversation drafts; all Odoo business validation remains at Gateway."""
 import copy
 import json
+import re
 import secrets
 import time
 from typing import Any
@@ -144,6 +145,40 @@ async def read(tool: str, params: dict, context) -> list[str]:
             if values.get("report_type") == "inventory" and not (params.get("date_from") or params.get("date_to")):
                 values.pop("date_from", None)
                 values.pop("date_to", None)
+            # Sanitize payload to match Gateway ReportRequest strictly (extra='forbid')
+            allowed_report_keys = {
+                "report_type", "date_from", "date_to", "company_ids", "partner_id",
+                "warehouse_id", "project_id", "assignee_id", "employee_id", "employee_name",
+                "product_id", "stage_id", "record_scope", "crm_type", "crm_status",
+                "contact_kind", "transfer_type", "task_date_field", "group_by",
+                "timezone", "output_format", "report_purpose",
+            }
+            if "employee_id" in values:
+                raw_eid = values.get("employee_id")
+                if raw_eid in (None, "", 0):
+                    values.pop("employee_id", None)
+                elif isinstance(raw_eid, str):
+                    if raw_eid.strip().isdigit() and int(raw_eid.strip()) > 0:
+                        values["employee_id"] = int(raw_eid.strip())
+                    else:
+                        if not values.get("employee_name"):
+                            values["employee_name"] = raw_eid.strip()
+                        values.pop("employee_id", None)
+            for id_key in ("partner_id", "warehouse_id", "project_id", "assignee_id", "product_id", "stage_id"):
+                if id_key in values:
+                    raw_id = values.get(id_key)
+                    if raw_id in (None, "", 0):
+                        values.pop(id_key, None)
+                    elif isinstance(raw_id, str) and raw_id.strip().isdigit() and int(raw_id.strip()) > 0:
+                        values[id_key] = int(raw_id.strip())
+            for dkey in ("date_from", "date_to"):
+                if isinstance(values.get(dkey), str):
+                    m_dmy = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", values[dkey].strip())
+                    if m_dmy:
+                        values[dkey] = f"{m_dmy[3]}-{int(m_dmy[2]):02d}-{int(m_dmy[1]):02d}"
+            if values.get("report_type") == "employee_weekly":
+                values.pop("group_by", None)
+            values = {k: v for k, v in values.items() if k in allowed_report_keys and v is not None}
             if not values.get("report_type"):
                 return ["Bạn muốn báo cáo bán hàng/báo giá, mua hàng/RFQ, CRM, liên hệ hay tồn kho/nhập xuất?"]
             if values["report_type"] not in {"inventory", "crm", "contacts", "employee_weekly"} and not (values.get("date_from") and values.get("date_to")):
