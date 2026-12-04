@@ -951,7 +951,7 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                     turn.payment_term_query = local_facts['payment_term_query']
                 if local_facts.get('pricelist_query') and not turn.pricelist_query and not turn.pricelist_id:
                     turn.pricelist_query = local_facts['pricelist_query']
-                if local_facts.get('customer_query') and (not turn.customer_query or requests_fresh_quote(text)):
+                if local_facts.get('customer_query') and not turn.customer_query:
                     turn.customer_query = local_facts['customer_query']
             return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='sales.quotation.collect', parameters=turn.model_dump(exclude_none=True))
         except Exception as exc:

@@ -629,9 +629,9 @@ async def test_exact_references_and_quantity_return_one_confirmation(quote_runti
                                         'validity_date': '2026-12-03', 'payment_term_id': 19}, context)
     assert 'bảng giá' in messages[0]
     messages = await collector.collect({'pricelist_query': 'Bảng giá'}, context)
-    preview = messages[0]
+    assert 'Đã đủ thông tin bắt buộc' in messages[0]
+    preview = (await quote_optional.handle('0', context, workflow.session(context)))[0]
     assert 'Customer' in preview and 'Product' in preview
-    assert '- Tham chiếu khách hàng: ' in preview and '(chưa điền)' not in preview
     saved = confirmations.get_confirmation(preview.confirmation_id)
     assert json.loads(saved['arguments_json']) == {'partner_id': 11, 'pricelist_id': 33,
         'validity_date': '2026-12-03', 'payment_term_id': 19, 'lines': [{'product_id': 22, 'quantity': 2}]}
@@ -654,7 +654,9 @@ async def test_confirmed_quote_resumes_only_for_missing_fields(quote_runtime, mo
                              'validity_date': '2026-12-03', 'payment_term_id': 19}, context)
     await collector.collect({'selected_id': 11}, context)
     await collector.collect({'selected_id': 22}, context)
-    preview = (await collector.collect({'pricelist_query': 'Bảng giá'}, context))[0]
+    menu = (await collector.collect({'pricelist_query': 'Bảng giá'}, context))[0]
+    assert 'Đã đủ thông tin bắt buộc' in menu
+    preview = (await quote_optional.handle('0', context, workflow.session(context)))[0]
     cid = preview.confirmation_id
     assert confirmations.claim_and_validate(cid, 1, 7, 'fixture-binding')[0]
     remote = {'status': 'failed', 'result': {'missing_fields': ['custom_fields.x_reference'],
@@ -1167,7 +1169,10 @@ async def test_pricelist_full_name_resolves_verified_odoo_row_and_preserves_fact
     assert draft['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 2}]
     assert draft['quotation_data']['validity_date'] == '2026-12-20'
     assert draft['quotation_data']['payment_term_id'] == 19
-    preview = reply[0]
+    assert 'Đã đủ thông tin bắt buộc' in reply[0]
+    assert confirmations.latest_draft_confirmation(user_id=1, chat_id=7,
+        telegram_binding_id='fixture-binding', draft_id=draft['draft_id']) is None
+    preview = (await quote_optional.handle('0', context, workflow.session(context)))[0]
     saved = confirmations.get_confirmation(preview.confirmation_id)
     assert json.loads(saved['arguments_json'])['pricelist_id'] == 3
 

@@ -189,12 +189,25 @@ class ConversationHistoryStore:
                     "pending_clarification": None,
                 }
 
-            # Sang ngày mới (theo lịch địa phương) hoặc quá 24h -> reset toàn bộ phiên chat, kể cả nháp cũ
+            # Refresh chat context across days. Keep a bound quotation draft so
+            # an unresolved quotation operation does not disappear at midnight.
             updated_at = row["updated_at"] if "updated_at" in row.keys() else None
             if updated_at and (
                 self._is_different_day(updated_at, now)
                 or (now - float(updated_at)) >= DAILY_RESET_SECONDS
             ):
+                draft = json.loads(row['active_draft_json'] or '{}')
+                if (isinstance(draft, dict) and draft.get('draft_type') == 'quotation'
+                        and (binding_id or 'default') == row['binding_id']):
+                    conn.execute(
+                        "UPDATE conversation_sessions SET history_json='[]', last_read_json='{}', "
+                        "pending_confirmation_json='{}', pending_clarification_json='{}', updated_at=? "
+                        "WHERE session_key=?",
+                        (now, key),
+                    )
+                    conn.commit()
+                    return {'history': [], 'last_read': {}, 'active_draft': draft,
+                            'pending': None, 'pending_clarification': None}
                 conn.execute("DELETE FROM conversation_sessions WHERE session_key = ?", (key,))
                 conn.commit()
                 return {
@@ -211,7 +224,7 @@ class ConversationHistoryStore:
                 draft_ts = draft.get("updated_at") if isinstance(draft, dict) else None
                 same_day_draft = not self._is_different_day(draft_ts, now)
                 durable = (
-                    same_day_draft
+                    (same_day_draft or draft.get('draft_type') == 'quotation')
                     and draft.get('draft_type') in ('quotation', 'business')
                     and (binding_id or 'default') == row['binding_id']
                 )
@@ -250,7 +263,8 @@ class ConversationHistoryStore:
             clarification = json.loads(row["pending_clarification_json"] or "{}") if "pending_clarification_json" in row.keys() else {}
 
             # Dọn dẹp bản nháp cũ còn sót từ ngày trước (ví dụ từ phiên trước bản nâng cấp)
-            if isinstance(draft, dict) and draft and self._is_different_day(draft.get("updated_at"), now):
+            if (isinstance(draft, dict) and draft.get('draft_type') != 'quotation'
+                    and self._is_different_day(draft.get("updated_at"), now)):
                 draft = {}
                 conn.execute(
                     "UPDATE conversation_sessions SET active_draft_json = '{}' WHERE session_key = ?",

@@ -112,6 +112,24 @@ def test_next_day_resets_entire_session_including_business_draft(tmp_path):
     assert session["pending_clarification"] is None
 
 
+def test_next_day_keeps_quotation_draft_but_expires_chat_context(tmp_path):
+    store = ConversationHistoryStore(db_path=str(tmp_path / "quotation_daily.db"))
+    draft = {'draft_type': 'quotation', 'draft_id': 'q-1',
+             'quotation_data': {'partner_id': 11}, 'updated_at': time.time() - 26 * 3600}
+    store.append_turn('https://odoo.local', 1, 777, 'bind_1', 'user', 'old context')
+    store.set_active_draft('https://odoo.local', 1, 777, 'bind_1', draft)
+    store.set_pending_clarification('https://odoo.local', 1, 777, 'bind_1', {'kind': 'choice'})
+    with store._get_connection() as conn:
+        conn.execute('UPDATE conversation_sessions SET updated_at = ?', (time.time() - 26 * 3600,))
+        conn.commit()
+    session = store.get_session('https://odoo.local', 1, 777, 'bind_1')
+    assert session['active_draft']['draft_id'] == 'q-1'
+    assert session['active_draft']['quotation_data'] == {'partner_id': 11}
+    assert session['history'] == []
+    assert session['last_read'] == {}
+    assert session['pending_clarification'] is None
+
+
 def test_stale_previous_day_draft_is_dropped_even_if_row_updated_today(tmp_path):
     store = ConversationHistoryStore(db_path=str(tmp_path / "stale_draft.db"))
     yesterday = time.time() - 36 * 3600
