@@ -158,58 +158,60 @@ class NaturalPipeline:
                 if draft_reply := interpret_purchase_draft_reply(clean_text, active):
                     return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.purchase_create', parameters=draft_reply)
             detected = detect_domains(clean_text)
+            explicit_quote = bool(re.search(r"\b(?:báo giá|bao gia|quotation)\b", lower))
             off_topic_query = bool(re.search(
                 r"\?|\b(?:cho tôi biết|cho mình biết|là gì|như thế nào|quy chế|nội quy|chính sách|sổ tay|tài liệu|hướng dẫn|quy trình|"
                 r"drive|gmail|calendar|docs|sheets|slides|mail|email|lịch|cuộc họp)\b",
                 lower,
             ))
             confirm_words = {'xác nhận', 'đồng ý', 'ok xác nhận', 'hủy', 'hủy bỏ', 'không xác nhận', 'từ chối'}
-            if (purchase_draft or stock_draft) and not off_topic_query and lower.rstrip('.!') not in confirm_words:
-                slot_domain = 'purchases' if purchase_draft else 'stock'
-                slot_tool = 'business.purchase_create' if purchase_draft else 'business.stock_create'
-                extracted = await extract_draft_slots(slot_domain, clean_text, active)
-                if extracted:
-                    if extracted.get('action') == 'off_topic':
-                        off_topic_query = True
-                    else:
-                        return IntentAnalysisResult(intent_type=IntentType.READ, tool_name=slot_tool, parameters=extracted)
-            if (purchase_draft or stock_draft) and off_topic_query and not (detected & {'purchases', 'stock'}):
-                topic_context = dict(session_context or {})
-                topic_context.pop("active_draft", None)
-                topic_context.pop("pending_clarification", None)
-                if getattr(get_settings(), "ENABLE_TWO_STAGE_ROUTER", False):
-                    routed = await self._route_two_stage(clean_text, context, topic_context)
-                    if routed is not None:
-                        return routed
-                return await self._dispatch_with_llm(clean_text, context, topic_context)
-            stock_request = (
-                'stock' in detected
-                and 'reports' not in detected
-                and not (detected & {'calendar', 'drive', 'docs', 'sheets', 'slides', 'tasks'})
-            )
-            if stock_request and not stock_draft and '?' not in clean_text and re.search(
-                r"\b(?:tạo|lập|lên|nhập kho|xuất kho|giao hàng|chuyển kho|tao|lap|nhap kho|xuat kho|giao hang|chuyen kho)\b",
-                lower,
-            ):
-                extracted = await extract_draft_slots('stock', clean_text, None)
-                if extracted and extracted.get('action') == 'start':
-                    return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.stock_create', parameters=extracted)
-            if stock_request or (stock_draft and not off_topic_query and lower.rstrip('.!') not in confirm_words):
-                return await self._dispatch_with_llm(clean_text, context, session_context, domains=['stock'])
-            purchase_request = (
-                'purchases' in detected
-                and 'reports' not in detected
-                and not (detected & {'calendar', 'drive', 'docs', 'sheets', 'slides', 'tasks'})
-            )
-            if purchase_request and not purchase_draft and '?' not in clean_text and re.search(
-                r"\b(?:tạo|lập|đặt|lên|mua|rfq|tao|lap|dat|mua)\b",
-                lower,
-            ):
-                extracted = await extract_draft_slots('purchases', clean_text, None)
-                if extracted and extracted.get('action') == 'start':
-                    return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.purchase_create', parameters=extracted)
-            if purchase_request or (purchase_draft and not off_topic_query and lower.rstrip('.!') not in confirm_words):
-                return await self._dispatch_with_llm(clean_text, context, session_context, domains=['purchases'])
+            if not explicit_quote:
+                if (purchase_draft or stock_draft) and not off_topic_query and lower.rstrip('.!') not in confirm_words:
+                    slot_domain = 'purchases' if purchase_draft else 'stock'
+                    slot_tool = 'business.purchase_create' if purchase_draft else 'business.stock_create'
+                    extracted = await extract_draft_slots(slot_domain, clean_text, active)
+                    if extracted:
+                        if extracted.get('action') == 'off_topic':
+                            off_topic_query = True
+                        else:
+                            return IntentAnalysisResult(intent_type=IntentType.READ, tool_name=slot_tool, parameters=extracted)
+                if (purchase_draft or stock_draft) and off_topic_query and not (detected & {'purchases', 'stock'}):
+                    topic_context = dict(session_context or {})
+                    topic_context.pop("active_draft", None)
+                    topic_context.pop("pending_clarification", None)
+                    if getattr(get_settings(), "ENABLE_TWO_STAGE_ROUTER", False):
+                        routed = await self._route_two_stage(clean_text, context, topic_context)
+                        if routed is not None:
+                            return routed
+                    return await self._dispatch_with_llm(clean_text, context, topic_context)
+                stock_request = (
+                    'stock' in detected
+                    and 'reports' not in detected
+                    and not (detected & {'calendar', 'drive', 'docs', 'sheets', 'slides', 'tasks'})
+                )
+                if stock_request and not stock_draft and '?' not in clean_text and re.search(
+                    r"\b(?:tạo|lập|lên|nhập kho|xuất kho|giao hàng|chuyển kho|tao|lap|nhap kho|xuat kho|giao hang|chuyen kho)\b",
+                    lower,
+                ):
+                    extracted = await extract_draft_slots('stock', clean_text, None)
+                    if extracted and extracted.get('action') == 'start':
+                        return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.stock_create', parameters=extracted)
+                if stock_request or (stock_draft and not off_topic_query and lower.rstrip('.!') not in confirm_words):
+                    return await self._dispatch_with_llm(clean_text, context, session_context, domains=['stock'])
+                purchase_request = (
+                    'purchases' in detected
+                    and 'reports' not in detected
+                    and not (detected & {'calendar', 'drive', 'docs', 'sheets', 'slides', 'tasks'})
+                )
+                if purchase_request and not purchase_draft and '?' not in clean_text and re.search(
+                    r"\b(?:tạo|lập|đặt|lên|mua|rfq|tao|lap|dat|mua)\b",
+                    lower,
+                ):
+                    extracted = await extract_draft_slots('purchases', clean_text, None)
+                    if extracted and extracted.get('action') == 'start':
+                        return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.purchase_create', parameters=extracted)
+                if purchase_request or (purchase_draft and not off_topic_query and lower.rstrip('.!') not in confirm_words):
+                    return await self._dispatch_with_llm(clean_text, context, session_context, domains=['purchases'])
         if (active.get('quotation_hints') or {}).get('unclassified_product_candidate') or (active.get('quotation_hints') or {}).get('product_query_1_needs_confirmation'):
             from app.business.quote_local import interpret as interpret_quote_local
             decision = interpret_quote_local(text, active, session_context)
@@ -1429,6 +1431,7 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                 isinstance(data, dict)
                 and str(data.get("intent_type") or "").lower() == "read"
                 and not data.get("tool_name")
+                and any(t.name == "knowledge.query" for t in selected)
             ):
                 data["tool_name"] = "knowledge.query"
                 params = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
