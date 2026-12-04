@@ -1,6 +1,7 @@
 """A PDF button selects the saved Odoo quotation before conversational edits."""
 import json
 import re
+import time
 
 from app.business.client import request
 from app.business.quote_fallback import plain
@@ -52,8 +53,10 @@ async def handle(text, context, session, store, pipeline):
         if opened.get('status') != 'OK':
             return [opened.get('message') or 'Bản duyệt này đã cũ. Hãy chờ PDF mới.']
         _pending_store(store, context, {'kind': 'quote_approval_feedback',
-            'token': feedback[1], 'name': opened['name']})
-        return [f"Bạn muốn góp ý gì cho báo giá {opened['name']}?"]
+            'token': feedback[1], 'name': opened['name'], 'order_id': opened['order_id'],
+            'version': opened.get('version'), 'company_id': opened.get('company_id'),
+            'opened_at': time.time()})
+        return [f"Anh muốn yêu cầu chỉnh sửa gì cho báo giá {opened['name']}? Nhập nội dung góp ý, hoặc nhắn Hủy."]
     if edit or approve:
         token = (edit or approve)[1]
         opened = await request(context, 'POST', 'quotations/pdf-open', {'token': token})
@@ -69,17 +72,36 @@ async def handle(text, context, session, store, pipeline):
         return [f"Bạn muốn sửa gì trên báo giá {opened['name']}?"]
     pending = (session.get('pending_clarification') or {})
     if pending.get('kind') == 'quote_approval_feedback':
+        if pending.get('opened_at') and time.time() - pending['opened_at'] > 1800:
+            _pending_store(store, context, None)
+            return [f"Lượt nhập góp ý cho báo giá {pending['name']} đã hết hạn. Hãy bấm lại Yêu cầu chỉnh sửa trên PDF hiện hành."]
         if plain(text) in ('huy', 'huy gop y', 'cancel'):
             _pending_store(store, context, None)
             return [f"Đã hủy nhập góp ý cho báo giá {pending['name']}."]
         if not text.strip():
             return [f"Bạn gửi nội dung cần sửa trên báo giá {pending['name']} nhé."]
+        linked = re.findall(r'\bS\d{3,}\b', str(session.get('reply_to_text') or '') + ' ' + text, re.I)
+        if linked and any(name.upper() != pending['name'].upper() for name in linked):
+            return [f"Bạn đang góp ý cho báo giá {pending['name']}. Hãy bấm Yêu cầu chỉnh sửa trên PDF của báo giá khác."]
         decided = await request(context, 'POST', 'quotations/approval-decision',
             {'token': pending['token'], 'feedback': text})
-        if decided.get('status') in ('recorded', 'recorded_not_delivered'):
+        if decided.get('status') == 'recorded' and isinstance(decided.get('message'), str) and decided['message'].strip():
             _pending_store(store, context, None)
+        elif decided.get('status') == 'recorded':
+            return ['Gateway báo đã ghi góp ý nhưng phản hồi thiếu thông tin chuyển cho sale. Giữ phiên góp ý để đối soát, chưa gửi lại tự động.']
+        elif decided.get('status') == 'stale':
+            _pending_store(store, context, None)
+            return [decided.get('message') or 'Bản duyệt này đã cũ. Hãy bấm lại nút trên PDF hiện hành.']
         return [decided.get('message') or 'Chưa chuyển được góp ý; bạn có thể gửi lại.']
     if pending.get('kind') != 'saved_quote_edit':
+        normalized = plain(text)
+        draft = session.get('active_draft') or {}
+        if (re.search(r'\b(?:chinh|doi|sua)\b.*\bso luong\b', normalized)
+                and not re.search(r'\b(?:rfq|don mua|nha cung cap)\b', normalized)
+                and not str(draft.get('business_action') or '').startswith('business.purchases.')):
+            available = await request(context, 'GET', 'quotations/approval-feedback-context')
+            if available.get('has_approver_pdf') is True:
+                return ['Chưa xác định được báo giá nhận góp ý từ tin nhắn này. Hãy bấm Yêu cầu chỉnh sửa trên PDF báo giá hiện hành rồi gửi lại nguyên văn góp ý.']
         return None
     named = re.search(r'\bS\d{3,}\b', text, re.I)
     if named and named.group().upper() != pending['name'].upper():

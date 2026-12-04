@@ -94,7 +94,7 @@ def test_quote_status_separates_native_state_and_internal_approval():
         'approval': {'status': 'pending', 'approvers': ['Người Duyệt A']}})
     assert 'Báo giá nháp' in text and 'Chờ cấp trên duyệt' in text
     assert 'Người Duyệt A' in text
-    assert 'khách chấp thuận' in text
+    assert 'khách chấp thuận' not in text
 
 
 def test_flow_confirmation_is_plain_text_and_has_long_enough_execution_lease(tmp_path):

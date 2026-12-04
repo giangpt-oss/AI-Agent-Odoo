@@ -315,7 +315,7 @@ async def extract_draft_slots(
     try:
         raw = await generate_json(
             prompt,
-            response_schema=schema_cls,
+            response_schema=schema_cls.model_json_schema(),
             timeout_seconds=timeout_seconds,
         )
         parsed = schema_cls.model_validate_json(_strip_json_fences(raw))

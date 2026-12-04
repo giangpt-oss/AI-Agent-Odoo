@@ -136,12 +136,77 @@ def _product_lines(clause):
     return []
 
 
+def _multiline_facts(clauses, draft, facts):
+    """Keep independent labelled facts and product/quantity rows when the model fails."""
+    if len(clauses) < 3:
+        return
+    free_rows = []
+    product_rows = []
+    waiting_product = None
+    for row in clauses:
+        norm = plain(row).strip()
+        if requests_fresh_quote(row) and not re.search(r'\b(?:cho|khach|san pham)\b', norm):
+            continue  # A standalone creation request is not a customer name.
+        if re.fullmatch(r'(?:ngay\s+)?\d{1,2}[/-]\d{1,2}[/-]\d{4}', norm):
+            continue
+        labelled_price = re.fullmatch(r'bang gia\s*(?::|la\s+)?\s*(.+)', norm)
+        if labelled_price:
+            normalized, offsets = normalized_with_map(row)
+            facts.setdefault('pricelist_query', original_slice(row, offsets, *labelled_price.span(1)))
+            continue
+        if re.fullmatch(r'(?:mac dinh|thuong mai|benh vien|default)(?:\s*\([a-z]{3}\))?', norm):
+            facts.setdefault('pricelist_query', row.strip())
+            continue
+        term = re.fullmatch(r'(\d+)\s+ngay', norm)
+        if term and (facts.get('validity_date') or (draft.get('quotation_data') or {}).get('validity_date')):
+            facts.setdefault('payment_term_query', f'{term[1]} ngày')
+            continue
+        if re.match(r'^(?:khach hang|ten khach hang|khach)\s*:', norm):
+            continue  # explicit_customer_name already preserves the original text
+        if re.match(r'^(?:(?:ngay\s+)?het han|dieu khoan|thanh toan|tra tien|hieu luc)\b', norm):
+            continue
+        direct_lines = _product_lines(row)
+        if direct_lines:
+            product_rows.extend(direct_lines)
+            waiting_product = None
+            continue
+        labelled_product = re.fullmatch(r'(?:san pham|hang hoa)\s*:\s*(.+)', norm)
+        if labelled_product:
+            waiting_product = row.split(':', 1)[1].strip()
+            continue
+        quantity = re.fullmatch(r'(?:so luong|sl)\s*:?\s*(\d+)', norm)
+        if quantity:
+            if waiting_product:
+                product_rows.append((waiting_product, int(quantity[1])))
+                waiting_product = None
+            elif free_rows:
+                product_rows.append((free_rows.pop(), int(quantity[1])))
+            continue
+        free_rows.append(row.strip())
+    if waiting_product:
+        product_rows.append((waiting_product, None))
+    if product_rows:
+        facts['line_updates'] = [
+            {'line_index': index, 'product_query': name, **({'quantity': amount} if amount is not None else {})}
+            for index, (name, amount) in enumerate(product_rows, 1)
+        ]
+    if len(free_rows) == 1:
+        candidate = free_rows[0]
+        current = facts.get('customer_query')
+        if not current or plain(candidate).endswith(plain(current)):
+            facts['customer_query'] = candidate
+
+
 def extract(text, draft=None, session=None, today=None, strict=False):
     draft, session = draft or {}, session or {}
     original = text.strip()
     norm = plain(original)
-    active = draft.get('draft_type') == 'quotation'
     creating = requests_fresh_quote(original)
+    # A new quotation starts from an empty parse context, even if an older
+    # quotation is still saved in this Telegram session.
+    active = draft.get('draft_type') == 'quotation' and not creating
+    if creating:
+        draft = {'draft_type': 'quotation', 'quotation_data': {'lines': []}, 'quotation_hints': {}}
     if not creating and not active:
         return None
     if re.search(r'\b(?:dung|khong|chua)\s+' + ACTION + r'\b', norm):
@@ -184,7 +249,7 @@ def extract(text, draft=None, session=None, today=None, strict=False):
         normalized, offsets = normalized_with_map(clause)
         # Explicit date and payment terms use distinct anchors; bare DD/MM/YYYY is accepted when active draft needs validity_date.
         date_match = re.search(r'\b(?:het han|hieu luc den|co hieu luc den)(?:\s+bao gia)?(?:\s+ngay)?\s*:?\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b', normalized)
-        if not date_match and active and not data.get('validity_date'):
+        if not date_match and (active or creating) and not data.get('validity_date'):
             date_match = re.fullmatch(r'(?:ngay\s+)?(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s+nhe|\s+a)?', normalized.strip())
         if date_match:
             try:
@@ -235,6 +300,8 @@ def extract(text, draft=None, session=None, today=None, strict=False):
     if lines:
         facts['line_updates'] = [{'line_index': i, 'product_query': name, 'quantity': amount}
                                  for i, (name, amount) in enumerate(lines, 1)]
+    if (active or creating) and '\n' in original:
+        _multiline_facts(clauses, draft, facts)
     if active and not lines:
         if not facts.get('pricelist_query') and re.fullmatch(r'(?:dung\s+)?(?:gia\s+)?(?:mac dinh|benh vien|thuong mai)(?:\s+nhe|\s+a|\s+voi)?', norm):
             normalized, offsets = normalized_with_map(original)

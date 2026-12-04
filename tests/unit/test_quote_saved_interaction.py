@@ -20,6 +20,22 @@ class Store:
 
 
 @pytest.mark.asyncio
+async def test_telegram_approval_uses_gateway_confirmed_result(monkeypatch):
+    token = 'e' * 24
+    context = SimpleNamespace(tenant='fixture', user_id=2, chat_id=8,
+        telegram_binding_id='binding', database='db')
+    calls = []
+    async def gateway(_context, method, path, payload):
+        calls.append((method, path, payload))
+        return {'status': 'approved', 'message':
+                'Báo giá S00133 đã được phê duyệt và chuyển thành đơn bán hàng.'}
+    monkeypatch.setattr(saved, 'request', gateway)
+    reply = await saved.handle('/quote_grant ' + token, context, {}, Store(), None)
+    assert reply == ['Báo giá S00133 đã được phê duyệt và chuyển thành đơn bán hàng.']
+    assert calls == [('POST', 'quotations/approval-decision', {'token': token})]
+
+
+@pytest.mark.asyncio
 async def test_pdf_button_edit_uses_selected_record_and_line(monkeypatch):
     token = 'a' * 24
     context = SimpleNamespace(tenant='fixture', user_id=1, chat_id=7,
@@ -43,6 +59,31 @@ async def test_pdf_button_edit_uses_selected_record_and_line(monkeypatch):
     assert result == ['Đã sửa báo giá S00097 trên cùng bản ghi và gửi PDF mới.']
     assert observed[-1] == ('quotations/pdf-edit', {'token': token, 'line_id': 31, 'quantity': 3})
     assert store.pending is None
+
+
+@pytest.mark.asyncio
+async def test_sale_single_line_quantity_change_uses_selected_quote(monkeypatch):
+    token = '9' * 24
+    context = SimpleNamespace(tenant='tenant-a', user_id=1, chat_id=7,
+        telegram_binding_id='sale-binding', database='db')
+    store = Store()
+    store.pending = {'kind': 'saved_quote_edit', 'name': 'S00131', 'token': token,
+                     'order_id': 130, 'version': 'v2',
+                     'lines': [{'id': 401, 'product_id': [22, 'Ghế nhựa'],
+                                'product_uom_qty': 2}]}
+    calls = []
+
+    async def gateway(_context, method, path, payload):
+        calls.append((method, path, payload))
+        return {'status': 'sent', 'message': 'Đã gửi PDF mới.'}
+
+    monkeypatch.setattr(saved, 'request', gateway)
+    result = await saved.handle('đổi số lượng lên 3', context,
+                                {'pending_clarification': store.pending}, store,
+                                SimpleNamespace(_call_gemini_raw=AsyncMock()))
+    assert 'PDF mới' in result[0]
+    assert calls == [('POST', 'quotations/pdf-edit',
+                      {'token': token, 'line_id': 401, 'quantity': 3})]
 
 
 @pytest.mark.asyncio
@@ -102,6 +143,122 @@ async def test_same_account_feedback_blocks_sale_button_until_cancelled(monkeypa
     cancelled = await saved.handle('hủy', context,
         {'pending_clarification': store.pending}, store, None)
     assert 'hủy' in cancelled[0] and store.pending is None
+    gateway.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('comment', ['Chỉnh số lượng lên 3', 'Đổi số lượng Ghế nhựa lên 3'])
+async def test_feedback_button_binds_verbatim_comment_before_business_router(monkeypatch, comment):
+    token = 'c' * 24
+    context = SimpleNamespace(tenant='tenant-a', user_id=2, chat_id=8,
+        telegram_binding_id='approver-binding', database='db')
+    store = Store()
+    calls = []
+
+    async def gateway(_context, method, path, payload):
+        calls.append((method, path, payload))
+        if path == 'quotations/approval-open':
+            return {'status': 'OK', 'order_id': 130, 'name': 'S00131',
+                    'version': 'v1', 'company_id': 1}
+        return {'status': 'recorded', 'message': 'Đã chuyển góp ý.'}
+
+    monkeypatch.setattr(saved, 'request', gateway)
+    opened = await saved.handle('/quote_feedback ' + token, context, {}, store, None)
+    assert 'S00131' in opened[0] and 'Hủy' in opened[0]
+    assert store.pending['order_id'] == 130 and store.pending['version'] == 'v1'
+    reply = await saved.handle(comment, context, {'pending_clarification': store.pending}, store, None)
+    assert reply == ['Đã chuyển góp ý.']
+    assert calls[-1] == ('POST', 'quotations/approval-decision', {'token': token, 'feedback': comment})
+    assert store.pending is None
+
+
+@pytest.mark.asyncio
+async def test_lost_feedback_state_guides_approver_back_to_pdf(monkeypatch):
+    context = SimpleNamespace(tenant='tenant-a', user_id=2, chat_id=8,
+        telegram_binding_id='approver-binding', database='db')
+    calls = []
+
+    async def gateway(_context, method, path, payload=None):
+        calls.append((method, path))
+        return {'has_approver_pdf': True}
+
+    monkeypatch.setattr(saved, 'request', gateway)
+    reply = await saved.handle('Chỉnh số lượng lên 3', context,
+        {'pending_clarification': None}, Store(), None)
+    assert 'bấm Yêu cầu chỉnh sửa' in reply[0]
+    assert calls == [('GET', 'quotations/approval-feedback-context')]
+
+
+@pytest.mark.asyncio
+async def test_feedback_delivery_failure_keeps_same_bound_token_for_retry(monkeypatch):
+    token = 'd' * 24
+    context = SimpleNamespace(tenant='tenant-a', user_id=2, chat_id=8,
+        telegram_binding_id='approver-binding', database='db')
+    store = Store()
+    store.pending = {'kind': 'quote_approval_feedback', 'token': token,
+                     'name': 'S00131', 'order_id': 130, 'version': 'v1'}
+    results = iter([
+        {'status': 'recorded_not_delivered', 'message': 'Chưa gửi được Telegram.'},
+        {'status': 'recorded', 'message': 'Đã chuyển góp ý.'},
+    ])
+    calls = []
+
+    async def gateway(_context, method, path, payload):
+        calls.append((method, path, payload))
+        return next(results)
+
+    monkeypatch.setattr(saved, 'request', gateway)
+    first = await saved.handle('Chỉnh số lượng lên 3', context,
+        {'pending_clarification': store.pending}, store, None)
+    assert first == ['Chưa gửi được Telegram.'] and store.pending['token'] == token
+    second = await saved.handle('Chỉnh số lượng lên 3', context,
+        {'pending_clarification': store.pending}, store, None)
+    assert second == ['Đã chuyển góp ý.'] and store.pending is None
+    assert calls == [('POST', 'quotations/approval-decision',
+                      {'token': token, 'feedback': 'Chỉnh số lượng lên 3'})] * 2
+
+
+@pytest.mark.asyncio
+async def test_feedback_malformed_success_keeps_pending_for_reconciliation(monkeypatch):
+    context = SimpleNamespace(tenant='tenant-a', user_id=2, chat_id=8,
+        telegram_binding_id='approver-binding', database='db')
+    store = Store()
+    store.pending = {'kind': 'quote_approval_feedback', 'token': 'd' * 24,
+                     'name': 'S00132', 'order_id': 131}
+    monkeypatch.setattr(saved, 'request', AsyncMock(return_value={'status': 'recorded'}))
+    reply = await saved.handle('đổi số lượng lên 3', context,
+        {'pending_clarification': store.pending}, store, None)
+    assert 'thiếu thông tin' in reply[0]
+    assert store.pending['order_id'] == 131
+
+
+@pytest.mark.asyncio
+async def test_feedback_reply_for_other_quote_cannot_retarget(monkeypatch):
+    context = SimpleNamespace(tenant='tenant-a', user_id=2, chat_id=8,
+        telegram_binding_id='approver-binding', database='db')
+    pending = {'kind': 'quote_approval_feedback', 'token': 'e' * 24,
+               'name': 'S00131', 'order_id': 130, 'version': 'v1'}
+    gateway = AsyncMock(side_effect=AssertionError('No Odoo write'))
+    monkeypatch.setattr(saved, 'request', gateway)
+    result = await saved.handle('Đổi số lượng lên 3', context,
+        {'pending_clarification': pending,
+         'reply_to_text': 'Anh muốn góp ý gì cho báo giá S00132?'}, Store(), None)
+    assert 'S00131' in result[0]
+    gateway.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_expired_feedback_prompt_does_not_become_business_command(monkeypatch):
+    context = SimpleNamespace(tenant='tenant-a', user_id=2, chat_id=8,
+        telegram_binding_id='approver-binding', database='db')
+    store = Store()
+    store.pending = {'kind': 'quote_approval_feedback', 'token': 'f' * 24,
+                     'name': 'S00131', 'order_id': 130, 'opened_at': 1.0}
+    gateway = AsyncMock(side_effect=AssertionError('No write after expiry'))
+    monkeypatch.setattr(saved, 'request', gateway)
+    reply = await saved.handle('Chỉnh số lượng lên 3', context,
+        {'pending_clarification': store.pending}, store, None)
+    assert 'hết hạn' in reply[0] and store.pending is None
     gateway.assert_not_awaited()
 
 
