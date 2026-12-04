@@ -171,10 +171,10 @@ def interpret(text, draft, session=None):
         candidate = (session.get('last_read') or {}).get('business_candidates_' + selection.get('kind', '')) or {}
         numbered = re.fullmatch(r'(?:(?:chọn|lấy)\s+)?(?:số\s*)?(\d+)', lower)
         if numbered:
-            rows = [row for row in candidate.get('data', {}).get('items', []) if row.get('id') in selection.get('ids', [])]
             number = int(numbered[1])
-            if 1 <= number <= len(rows):
-                return {'action': 'update', 'selected_id': rows[number - 1]['id']}
+            displayed_ids = selection.get('ids') or []
+            if 1 <= number <= len(displayed_ids):
+                return {'action': 'update', 'selected_id': displayed_ids[number - 1]}
         requested = re.sub(r'^(?:chọn|lấy)\s+', '', text, flags=re.I).casefold()
         matches = [row['id'] for row in candidate.get('data', {}).get('items', [])
                    if row.get('id') in selection.get('ids', []) and requested == str(row.get('display_name') or row.get('name', '')).casefold()]

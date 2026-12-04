@@ -4,12 +4,20 @@ import json
 import re
 import secrets
 import time
+import unicodedata
 
 from app.business.client import request
 from app.business.quote_schema import QuoteTurn
 from app.business.workflow import (
     confirmation_service, latest_quote_confirmation, remember, resume_quote, session, store,
 )
+
+
+def pricelist_name_key(value):
+    """Compare Odoo display names without translating distinct price lists."""
+    name = unicodedata.normalize('NFKC', str(value or ''))
+    name = re.sub(r'\s*\(\s*[A-Za-z]{3}\s*\)\s*$', '', name)
+    return ' '.join(name.casefold().split())
 
 
 def state_prompt(draft):
@@ -131,6 +139,54 @@ def apply_line_facts(turn, payload, hints):
         line.setdefault('custom_fields', {}).update(turn.line_custom_fields)
 
 
+def recover_pending_multiline_facts(draft, history):
+    """Re-read a prior user turn when an older draft omitted fields before selection."""
+    from app.business.quote_fallback import extract, plain
+    from app.business.quote_schema import QuoteLineFacts
+
+    payload = draft['quotation_data']
+    hints = draft['quotation_hints']
+    if (payload.get('payment_term_id') and payload.get('lines')
+            and all(line.get('product_id') and line.get('quantity') for line in payload['lines'])):
+        return
+    for entry in reversed(history):
+        text = str(entry.get('content') or '')
+        if entry.get('role') != 'user' or '\n' not in text:
+            continue
+        facts = extract(text, draft, {}) or {}
+        customer = facts.get('customer_query')
+        expiry = facts.get('validity_date')
+        saved_customer = hints.get('customer_query')
+        saved_expiry = payload.get('validity_date')
+        # A matching saved anchor ties the old turn to this draft. Never import
+        # facts from an unrelated quotation in the same conversation history.
+        if not ((customer and saved_customer and plain(customer) == plain(saved_customer))
+                or (expiry and saved_expiry and expiry == saved_expiry)):
+            continue
+        if customer and saved_customer and plain(customer) != plain(saved_customer):
+            continue
+        if expiry and saved_expiry and expiry != saved_expiry:
+            continue
+        if not payload.get('validity_date') and expiry:
+            payload['validity_date'] = expiry
+        if not hints.get('customer_query') and customer and not payload.get('partner_id'):
+            hints['customer_query'] = customer
+        if not payload.get('payment_term_id') and not hints.get('payment_term_query') and facts.get('payment_term_query'):
+            hints['payment_term_query'] = facts['payment_term_query']
+        if facts.get('line_updates'):
+            for line in facts['line_updates']:
+                index = line['line_index']
+                existing = payload['lines'][index - 1] if index <= len(payload['lines']) else {}
+                missing = dict(line)
+                if existing.get('product_id') or hints.get(f'product_query_{index}'):
+                    missing.pop('product_query', None)
+                if existing.get('quantity'):
+                    missing.pop('quantity', None)
+                if 'product_query' in missing or 'quantity' in missing:
+                    apply_line_facts(QuoteLineFacts.model_validate(missing), payload, hints)
+        return
+
+
 def save(context, draft, previous):
     saved = store.set_active_draft(context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft,
         database=context.database, expected_version=previous.get('version') if previous else None,
@@ -233,6 +289,18 @@ def quarantine_price_candidate(draft, history):
 
 
 async def collect(params, context):
+    uncertain = []
+    if QuoteTurn.model_validate(params).action == 'start':
+        uncertain = confirmation_service.unresolved_quote_confirmations(
+            user_id=context.user_id, chat_id=context.chat_id,
+            telegram_binding_id=context.telegram_binding_id or 'default')
+    result = await _collect(params, context)
+    if uncertain:
+        return [f'Yêu cầu cũ {uncertain[0]["operation_id"]} chưa rõ kết quả tạo trên Odoo; tôi giữ nguyên để đối soát. Bạn có thể nhập nháp mới, nhưng xác nhận có nội dung trùng sẽ bị chặn.', *result]
+    return result
+
+
+async def _collect(params, context):
     from app.business.workflow import prepare
 
     turn = QuoteTurn.model_validate(params)
@@ -259,7 +327,15 @@ async def collect(params, context):
         label = turn.quotation_name or result.get('name') or result.get('id')
         return [f"Báo giá {label} vẫn đã lưu trên Odoo. Chưa gửi lại được PDF: {remote.get('message') or 'hãy thử lại sau'}. Không tạo báo giá mới."]
     if turn.action == 'show':
-        return [state_prompt(previous)] if previous else ['Chưa có nháp báo giá.']
+        if previous:
+            recovered = copy.deepcopy(previous)
+            recover_pending_multiline_facts(recovered, session(context).get('history') or [])
+            if recovered != previous:
+                if not save(context, recovered, previous):
+                    return ['Nháp đã thay đổi. Vui lòng thử lại.']
+                return await collect({'action': 'update'}, context)
+            return [state_prompt(previous)]
+        return ['Chưa có nháp báo giá.']
     if turn.action == 'confirm':
         return ['Chọn Xác nhận trên bản xem trước để tạo báo giá.']
     if turn.action == 'status':
@@ -269,10 +345,12 @@ async def collect(params, context):
     if turn.action == 'cancel':
         from app.business.workflow import edit_quote
         return await edit_quote({'action': 'cancel'}, context)
-    if prior and prior['status'] in ('executing', 'unknown_result'):
+    if turn.action != 'start' and prior and prior['status'] in ('executing', 'unknown_result'):
         from app.business.quote_status import refresh_confirmation
         prior, remote = await refresh_confirmation(context, confirmation_service, prior)
         if prior['status'] in ('executing', 'unknown_result'):
+            if remote == 'manual_review_required':
+                return [f'Yêu cầu {prior["operation_id"]} vẫn chưa rõ kết quả sau thời gian đối soát tự động. Cần kiểm tra thủ công trên Odoo; tôi không gửi lại lệnh tạo. Bạn có thể bắt đầu nháp mới.']
             if remote == 'in_progress':
                 return ['Đang tạo báo giá trên Odoo. Tôi sẽ gửi kết quả khi hoàn tất.']
             return ['Đang đối soát kết quả tạo báo giá trên Odoo.']
@@ -281,9 +359,16 @@ async def collect(params, context):
     if turn.action == 'start' or not previous:
         draft = {'draft_type': 'quotation', 'draft_id': 'quote_' + secrets.token_hex(8), 'version': 1,
                  'content': 'Báo giá nháp', 'quotation_data': {'lines': []}, 'quotation_hints': {}}
+        uncertain = confirmation_service.unresolved_quote_confirmations(
+            user_id=context.user_id, chat_id=context.chat_id,
+            telegram_binding_id=context.telegram_binding_id or 'default')
+        if uncertain:
+            draft['quotation_hints']['prior_uncertain_operation'] = uncertain[0]['operation_id']
         prior = None
     else:
         draft = copy.deepcopy(previous)
+        if (turn.selected_id and (draft.get('quotation_hints', {}).get('selection') or {}).get('kind') == 'pricelists'):
+            recover_pending_multiline_facts(draft, session(context).get('history') or [])
     payload = draft['quotation_data']
     hints = draft.setdefault('quotation_hints', {})
     candidate = hints.get('unclassified_product_candidate')
@@ -386,27 +471,35 @@ async def collect(params, context):
         if not isinstance(data.get('items'), list):
             return ['Đã lưu nháp. Tra cứu Odoo chưa hoàn tất: ' + str(data.get('message', 'hãy thử lại.'))]
         rows = data['items']
-        remember(context, f'business_candidates_{kind}', {'kind': kind, 'data': data, 'observed_at': time.time()})
         if not rows:
             return [f'Không tìm thấy {query!r} trong Odoo. Hãy cung cấp tên hoặc mã chính xác.']
         resolved = data.get('resolved_query') or query
-        exact = [row for row in rows if resolved.strip().casefold() in {
-            str(row.get(key) or '').strip().casefold() for key in ('name', 'display_name', 'default_code')
-        }]
+        if kind == 'pricelists':
+            key = pricelist_name_key(resolved)
+            exact = [row for row in rows if key and key in {
+                pricelist_name_key(row.get(field)) for field in ('name', 'display_name')
+            }]
+        else:
+            exact = [row for row in rows if resolved.strip().casefold() in {
+                str(row.get(field) or '').strip().casefold() for field in ('name', 'display_name', 'default_code')
+            }]
+        choices = exact if kind == 'pricelists' and len(exact) > 1 else rows
+        remember(context, f'business_candidates_{kind}', {'kind': kind, 'data': {**data, 'items': choices},
+                                                            'observed_at': time.time()})
         draft = copy.deepcopy(saved)
         if data.get('company_id'):
             draft['quotation_data'].setdefault('company_id', data['company_id'])
-        if (len(rows) == 1 and data.get('exact_match_unique') is True) or (len(rows) == 1 and data.get('unique_query_match') is True):
+        if (kind == 'pricelists' and len(exact) == 1) or (len(rows) == 1 and data.get('exact_match_unique') is True) or (len(rows) == 1 and data.get('unique_query_match') is True and not (kind == 'pricelists' and len(exact) > 1)):
             save_reference(draft, kind, index, exact[0] if exact else rows[0])
         else:
             draft['quotation_hints']['selection'] = {'kind': kind, 'line_index': index,
-                'ids': [row['id'] for row in rows], 'at': time.time()}
+                'ids': [row['id'] for row in choices], 'at': time.time()}
         saved = save(context, draft, saved)
         if not saved:
             return ['Nháp đã thay đổi trong lúc tra cứu. Vui lòng xem lại.']
         if draft['quotation_hints'].get('selection'):
             label = 'khách hàng' if kind == 'partners' else 'bảng giá' if kind == 'pricelists' else 'điều khoản thanh toán' if kind == 'payment_terms' else f'sản phẩm dòng {index}'
-            options = '\n'.join(f"{number}. {row.get('name') or row.get('display_name')} (ID {row['id']})" for number, row in enumerate(rows, 1))
+            options = '\n'.join(f"{number}. {row.get('name') or row.get('display_name')} (ID {row['id']})" for number, row in enumerate(choices, 1))
             return [f'Bạn muốn chọn {label} nào trong Odoo? Trả lời bằng số thứ tự của danh sách này.\n{options}']
     if not saved['quotation_data'].get('pricelist_id') and saved['quotation_data'].get('partner_id') and saved['quotation_data'].get('lines') and all(line.get('product_id') for line in saved['quotation_data']['lines']):
         return [await ask_pricelist(context, saved)]

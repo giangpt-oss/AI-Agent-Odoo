@@ -38,6 +38,7 @@ ENV PYTHONDONTWRITEBYTECODE=1
 
 # Copy mã nguồn dự án
 COPY app ./app
+COPY scripts/manual_close_unknown_quote.py ./scripts/manual_close_unknown_quote.py
 
 # Chuyển quyền cho appuser
 RUN mkdir -p /app/data && chown -R appuser:appgroup /app

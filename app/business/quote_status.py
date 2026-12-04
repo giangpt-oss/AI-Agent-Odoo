@@ -26,8 +26,6 @@ def result_message(result):
             text += '\nNgười duyệt: ' + ', '.join(approval['approvers']) + '.'
         if approval.get('agent_review_required'):
             text += '\nCần kiểm tra phiên bản xin duyệt trước khi gửi qua Agent.'
-        if state in ('draft', 'sent'):
-            text += '\nChỉ chuyển thành đơn bán sau khi khách chấp thuận.'
     if result.get('url'):
         text += '\n' + result['url']
     return text
@@ -45,6 +43,16 @@ async def status_by_name(context, name, company_id=None):
 
 async def refresh_confirmation(context, confirmations, conf):
     if conf and conf['status'] in ('executing', 'unknown_result'):
+        created_at = conf.get('created_at')
+        if conf['status'] == 'unknown_result' and created_at:
+            try:
+                stamp = datetime.fromisoformat(created_at)
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=UTC)
+                if (datetime.now(UTC) - stamp).total_seconds() > 600:
+                    return conf, 'manual_review_required'
+            except ValueError:
+                pass
         remote = await request(context, 'GET', 'actions/' + conf['operation_id'])
         if remote.get('status') in ('completed', 'failed'):
             confirmations.reconcile_confirmation_result(conf['confirmation_id'], status=remote['status'],

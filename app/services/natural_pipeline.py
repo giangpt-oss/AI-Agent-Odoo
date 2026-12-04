@@ -850,13 +850,13 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                                 t_line.product_query = l_line.product_query
                             if t_line.quantity is None and l_line.quantity is not None:
                                 t_line.quantity = l_line.quantity
-                if local_facts.get('validity_date') and not turn.validity_date:
+                if local_facts.get('validity_date') and (not turn.validity_date or requests_fresh_quote(text)):
                     turn.validity_date = local_facts['validity_date']
                 if local_facts.get('payment_term_query') and not turn.payment_term_query and not turn.payment_term_id:
                     turn.payment_term_query = local_facts['payment_term_query']
                 if local_facts.get('pricelist_query') and not turn.pricelist_query and not turn.pricelist_id:
                     turn.pricelist_query = local_facts['pricelist_query']
-                if local_facts.get('customer_query') and not turn.customer_query:
+                if local_facts.get('customer_query') and (not turn.customer_query or requests_fresh_quote(text)):
                     turn.customer_query = local_facts['customer_query']
             return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='sales.quotation.collect', parameters=turn.model_dump(exclude_none=True))
         except Exception as exc:
@@ -875,6 +875,9 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                 return IntentAnalysisResult(intent_type=IntentType.CLARIFY,
                     clarification_prompt='Bạn muốn đổi số lượng của sản phẩm nào?')
             if local_facts:
+                session_context['_route_meta'] = {
+                    **(session_context.get('_route_meta') or {}), 'fallback_used': True,
+                }
                 validated = QuoteTurn.model_validate(local_facts)
                 return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='sales.quotation.collect',
                                             parameters=validated.model_dump(exclude_none=True))

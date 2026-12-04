@@ -522,6 +522,22 @@ class ConfirmationService:
                 pass
 
             # Sinh execution token và lease 30s
+            if c_act == 'sales.quotation.create':
+                uncertain = conn.execute('''SELECT operation_id, arguments_json FROM pending_confirmations
+                    WHERE user_id=? AND chat_id=? AND telegram_binding_id=?
+                      AND action=? AND status IN ('executing', 'unknown_result')
+                      AND confirmation_id<>?''', (c_uid, c_chat, c_bind, c_act, cid)).fetchall()
+                current_args = json.loads(c_args)
+                for old_op, old_json in uncertain:
+                    old_args = json.loads(old_json)
+                    same_customer = old_args.get('partner_id') and old_args.get('partner_id') == current_args.get('partner_id')
+                    same_date = old_args.get('validity_date') == current_args.get('validity_date')
+                    old_products = [line.get('product_id') for line in old_args.get('lines', [])]
+                    new_products = [line.get('product_id') for line in current_args.get('lines', [])]
+                    if same_customer and same_date and old_products and old_products == new_products:
+                        conn.commit()
+                        return False, f'Yêu cầu {old_op} chưa rõ kết quả. Nháp này có thể tạo trùng báo giá; cần đối soát thủ công trước khi xác nhận.', None
+
             execution_token = f"tok_{secrets.token_hex(8)}"
             from app.business.operations import PURCHASE_FLOW_ACTIONS, QUOTE_FLOW_ACTIONS
             lease_expires_at = now_ts + (75.0 if c_act in QUOTE_FLOW_ACTIONS | PURCHASE_FLOW_ACTIONS else 30.0)
@@ -789,6 +805,37 @@ class ConfirmationService:
                 (user_id, chat_id, telegram_binding_id, draft_id, 'sales.quotation.create')).fetchone()
             return dict(row) if row else None
 
+    def unresolved_quote_confirmations(self, *, user_id, chat_id, telegram_binding_id):
+        """Keep uncertain writes visible even after the active draft changes."""
+        with sqlite3.connect(self.db_path, timeout=20.0) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute('''SELECT * FROM pending_confirmations
+                WHERE user_id=? AND chat_id=? AND telegram_binding_id=?
+                  AND action='sales.quotation.create' AND status IN ('executing', 'unknown_result')
+                ORDER BY created_at DESC''', (user_id, chat_id, telegram_binding_id)).fetchall()
+            return [dict(row) for row in rows]
+
+    def close_manual_unknown_quote(self, *, user_id: int, chat_id: int,
+                                   telegram_binding_id: str, operation_id: str,
+                                   actor: str, reason: str, gateway_status: str) -> bool:
+        """Release one draft only after the Gateway ledger was manually closed."""
+        if gateway_status != 'manual_closed_unknown' or not actor.strip() or len(reason.strip()) < 20:
+            raise ValueError('Thiếu kết quả Gateway, người xử lý hoặc lý do đối soát.')
+        now = datetime.now(UTC).isoformat()
+        audit = {'decision': 'manual_closed_unknown', 'actor': actor.strip(),
+                 'reason': reason.strip(), 'at': now, 'odoo_result': 'unverified'}
+        with sqlite3.connect(self.db_path, timeout=20.0) as conn:
+            cursor = conn.execute('''UPDATE pending_confirmations
+                SET status='manual_closed_unknown', result_json=?, error_message=?,
+                    execution_token=NULL, lease_expires_at=NULL, updated_at=?
+                WHERE user_id=? AND chat_id=? AND telegram_binding_id=? AND operation_id=?
+                  AND action='sales.quotation.create' AND status='unknown_result' ''',
+                (json.dumps({'manual_resolution': audit}, ensure_ascii=False),
+                 'Đã đóng thủ công; kết quả Odoo chưa xác định.', now,
+                 user_id, chat_id, telegram_binding_id, operation_id))
+            conn.commit()
+            return cursor.rowcount == 1
+
     def get_confirmation(self, identifier: str) -> Optional[Dict[str, Any]]:
         clean_id = identifier.strip()
         with sqlite3.connect(self.db_path, timeout=20.0) as conn:
@@ -911,12 +958,13 @@ class ConfirmationService:
                        telegram_user_id, action, status, execution_token, lease_expires_at
                 FROM pending_confirmations
                 WHERE (status = 'unknown_result' OR (status = 'executing' AND (lease_expires_at IS NULL OR lease_expires_at < ?)))
+                  AND created_at >= ?
                   AND operation_id IS NOT NULL
                   AND action NOT LIKE 'tasks.%'
                 ORDER BY updated_at ASC
                 LIMIT 20
                 """,
-                (now_ts,),
+                (now_ts, (datetime.now(UTC) - timedelta(minutes=10)).isoformat()),
             )
             return [dict(r) for r in cursor.fetchall()]
 
