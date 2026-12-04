@@ -22,11 +22,18 @@ async def request(context, method: str, path: str, payload=None) -> dict[str, An
             else:
                 kwargs["json"] = {**scope(context), **(payload or {})}
             response = await client.request(method, url, **kwargs)
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError:
+                return {"status": "gateway_error", "http_status": response.status_code,
+                        "message": f"Gateway trả HTTP {response.status_code} nhưng không có phản hồi JSON. Kết quả thao tác cần được đối soát; chưa gửi lại lệnh ghi."}
+            if not isinstance(data, dict):
+                return {"status": "gateway_error", "http_status": response.status_code,
+                        "message": "Gateway trả dữ liệu không đúng hợp đồng API. Kết quả thao tác cần được đối soát."}
             if response.is_error:
                 detail = data.get("detail", data)
                 message = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
-                return {"status": "error", "message": message}
+                return {"status": "error", "http_status": response.status_code, "message": message}
             return data
     except (httpx.HTTPError, ValueError):
         return {"status": "error", "message": "Không thể lấy phản hồi Gateway. Hãy kiểm tra kết nối; không tự gửi lại thao tác ghi."}
