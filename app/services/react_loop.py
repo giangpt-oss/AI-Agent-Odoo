@@ -43,6 +43,11 @@ _SKIP_REACT_TOOLS = frozenset({
     "business.quotation_chatter",
     "business.draft",
     "business.preview",
+    "sales.quotation.collect",
+    "sales.quotation.draft",
+    "sales.quotation.preview",
+    "sales.quotation.status",
+    "sales.quotation.lookup",
 })
 
 _COMPOUND_CUE_RE = re.compile(
@@ -643,7 +648,11 @@ class ReactAgentLoop:
             return _loop_breaker_message()
 
         # Final synthesis if last message is raw JSON or multiple observations need summarization
-        if last_non_empty_messages and not _looks_like_raw_json("\n".join(str(m) for m in last_non_empty_messages)):
+        is_internal_schema_err = any(
+            str(m).startswith(("Lỗi schema:", "Sai tham số:", "Lỗi schema tham số:"))
+            for m in last_non_empty_messages
+        )
+        if last_non_empty_messages and not is_internal_schema_err and not _looks_like_raw_json("\n".join(str(m) for m in last_non_empty_messages)):
             if len(observations) <= 1:
                 return last_non_empty_messages
 
@@ -661,7 +670,9 @@ class ReactAgentLoop:
                 if not _verify_reply_grounding(candidate, observations, context_block, user_text):
                     return [candidate]
 
-        return last_non_empty_messages or ["Chưa thu thập đủ thông tin để trả lời yêu cầu này."]
+        if last_non_empty_messages and not is_internal_schema_err:
+            return last_non_empty_messages
+        return ["Hệ thống AI đang phản hồi chậm hoặc chưa khớp công cụ phù hợp. Bạn vui lòng thử gửi lại yêu cầu giúp tôi nhé."]
 
 
 react_agent_loop = ReactAgentLoop()
