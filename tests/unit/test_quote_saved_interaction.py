@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.business import quote_saved_interaction as saved
+from app.business import quote_optional
 from app.business.quote_local import interpret
 
 
@@ -17,6 +18,33 @@ class Store:
 
     def clear_pending_clarification(self, *args, **kwargs):
         self.pending = None
+
+
+@pytest.mark.asyncio
+async def test_saved_quote_menu_reads_same_order_values_and_number_opens_current(monkeypatch):
+    token = 'f' * 24
+    context = SimpleNamespace(tenant='fixture', user_id=1, chat_id=7,
+        telegram_binding_id='binding', database='db', timezone='Asia/Ho_Chi_Minh')
+    store = Store()
+    async def gateway(_context, method, path, payload):
+        assert method == 'POST' and path == 'quotations/pdf-open'
+        return {'status': 'OK', 'order_id': 97, 'name': 'S00097', 'version': 'v2',
+                'lines': [], 'optional_items': {
+                    'user_id': {'value': 29, 'label': 'Trần Minh Trúc'},
+                    'require_payment': {'value': False, 'label': False},
+                    'team_id': {'value': 31, 'label': 'Bán lẻ - HN'}}}
+    async def metadata(_context, method, path, params):
+        assert method == 'GET' and path == 'quotations/optional-metadata'
+        return {'available': True, 'type': 'many2one'}
+    monkeypatch.setattr(saved, 'request', gateway)
+    monkeypatch.setattr(quote_optional, 'request', metadata)
+    menu = (await saved.handle('/quote_edit ' + token, context, {}, store, None))[0]
+    assert '1. Nhân viên sales: Trần Minh Trúc' in menu
+    assert '2. Bộ phận sales: Bán lẻ - HN' in menu
+    assert '4. Thanh toán online: Tắt' in menu
+    question = (await saved.handle('2', context, {'pending_clarification': store.pending}, store, None))[0]
+    assert 'Giá trị hiện tại của Bộ phận sales: Bán lẻ - HN' in question
+    assert store.pending['optional_field'] == 'team_id'
 
 
 @pytest.mark.asyncio

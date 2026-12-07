@@ -720,7 +720,10 @@ def quote_runtime(tmp_path, monkeypatch):
 
     monkeypatch.setattr(collector, 'request', rpc)
     async def salesperson(ctx, method, path, params=None):
-        assert method == 'GET' and path == 'quotations/salesperson'
+        assert method == 'GET'
+        if path == 'quotations/optional-defaults':
+            return {'company_id': 1, 'items': {}}
+        assert path == 'quotations/salesperson'
         uid = (params or {}).get('selected_user_id', ctx.odoo_uid)
         return {'id': uid, 'name': 'Sale' if uid == ctx.odoo_uid else 'Giang',
                 'source': 'creator' if uid == ctx.odoo_uid else 'selected'}
@@ -1046,6 +1049,105 @@ def _complete_optional_fixture(context):
 
 
 @pytest.mark.asyncio
+async def test_optional_menu_shows_frozen_odoo_defaults_and_explicit_false(quote_runtime, monkeypatch):
+    context, _, confirmations = quote_runtime
+    context.odoo_uid = 29
+    _complete_optional_fixture(context)
+    async def rpc(ctx, method, path, params=None):
+        assert method == 'GET'
+        if path == 'quotations/salesperson':
+            return {'id': 29, 'name': 'Trần Minh Trúc'}
+        if path == 'quotations/optional-defaults':
+            return {'items': {'team_id': {'value': 31, 'label': 'Bán lẻ - HN'},
+                              'warehouse_id': {'value': 8, 'label': 'Kho Hà Nội'},
+                              'require_signature': {'value': True, 'label': True},
+                              'require_payment': {'value': False, 'label': False}}}
+        raise AssertionError(path)
+    monkeypatch.setattr(workflow, 'request', rpc)
+    menu = (await workflow.prepare(context))[0]
+    assert '1. Nhân viên sales: Trần Minh Trúc' in menu
+    assert '2. Bộ phận sales: Bán lẻ - HN' in menu
+    assert '3. Chữ ký online: Bật' in menu
+    assert '4. Thanh toán online: Tắt' in menu
+    assert '8. Kho hàng: Kho Hà Nội' in menu
+    assert '5. Tham chiếu khách hàng\n' in menu
+    assert confirmations.latest_draft_confirmation(user_id=1, chat_id=7,
+        telegram_binding_id='fixture-binding', draft_id='quote_optional_fixture') is None
+    draft = workflow.session(context)['active_draft']
+    assert draft['quotation_data']['optional_fields']['require_payment'] is False
+    preview = (await quote_optional.handle('Bỏ qua', context, workflow.session(context)))[0]
+    assert 'Nhân viên sales: Trần Minh Trúc' in preview
+    assert 'Thanh toán online: Tắt' in preview
+    saved = confirmations.get_confirmation(preview.confirmation_id)
+    args = json.loads(saved['arguments_json'])
+    assert args['optional_fields']['team_id'] == 31
+    assert args['optional_fields']['require_payment'] is False
+
+
+@pytest.mark.asyncio
+async def test_optional_menu_edit_and_skip_item_preserves_existing_value(quote_runtime, monkeypatch):
+    context, _, _ = quote_runtime
+    _complete_optional_fixture(context)
+    current = workflow.session(context)['active_draft']
+    updated = json.loads(json.dumps(current))
+    updated['quotation_data']['optional_fields'] = {'require_signature': False,
+        'client_order_ref': 'REF-OLD'}
+    collector.save(context, updated, current)
+    async def metadata(_context, method, path, params):
+        assert method == 'GET' and path == 'quotations/optional-metadata'
+        return {'available': True, 'type': 'boolean' if params['field'] == 'require_signature' else 'char'}
+    monkeypatch.setattr(quote_optional, 'request', metadata)
+    menu = await quote_optional.ensure(context, workflow.session(context)['active_draft'])
+    assert '3. Chữ ký online: Tắt' in menu
+    assert '5. Tham chiếu khách hàng: REF-OLD' in menu
+    question = (await quote_optional.handle('3, 5', context, workflow.session(context)))[0]
+    assert 'Giá trị hiện tại của Chữ ký online: Tắt' in question
+    next_question = (await quote_optional.handle('Có', context, workflow.session(context)))[0]
+    assert 'Giá trị hiện tại của Tham chiếu khách hàng: REF-OLD' in next_question
+    await quote_optional.handle('Bỏ qua mục này', context, workflow.session(context))
+    reopened = (await quote_optional.handle('Thêm mục khác', context, workflow.session(context)))[0]
+    assert '3. Chữ ký online: Bật' in reopened
+    assert '5. Tham chiếu khách hàng: REF-OLD' in reopened
+
+
+@pytest.mark.asyncio
+async def test_dependent_default_refresh_keeps_explicit_choice(quote_runtime, monkeypatch):
+    context, _, _ = quote_runtime
+    context.odoo_uid = 29
+    _complete_optional_fixture(context)
+    default_team = {'id': 31}
+    async def rpc(ctx, method, path, params=None):
+        assert method == 'GET'
+        if path == 'quotations/salesperson':
+            return {'id': 29, 'name': 'Trần Minh Trúc'}
+        if path == 'quotations/optional-defaults':
+            return {'items': {'team_id': {'value': default_team['id'],
+                                          'label': 'Đội ' + str(default_team['id'])}}}
+        raise AssertionError(path)
+    monkeypatch.setattr(workflow, 'request', rpc)
+    await workflow.prepare(context)
+    first = workflow.session(context)['active_draft']
+    assert first['quotation_data']['optional_fields']['team_id'] == 31
+    changed = json.loads(json.dumps(first))
+    changed['quotation_data']['partner_id'] = 12
+    collector.save(context, changed, first)
+    default_team['id'] = 52
+    menu = (await workflow.prepare(context))[0]
+    assert '2. Bộ phận sales: Đội 52' in menu
+    current = workflow.session(context)['active_draft']
+    selected = json.loads(json.dumps(current))
+    selected['quotation_data']['optional_fields']['team_id'] = 77
+    selected['quotation_hints']['optional_labels']['team_id'] = 'Đội đã chọn'
+    selected['quotation_hints']['optional_auto_fields'].pop('team_id')
+    selected['quotation_data']['partner_id'] = 13
+    collector.save(context, selected, current)
+    default_team['id'] = 88
+    menu = (await workflow.prepare(context))[0]
+    assert '2. Bộ phận sales: Đội đã chọn' in menu
+    assert workflow.session(context)['active_draft']['quotation_data']['optional_fields']['team_id'] == 77
+
+
+@pytest.mark.asyncio
 async def test_creator_odoo_uid_is_shown_and_frozen_in_same_confirmation_payload(quote_runtime):
     context, _, confirmations = quote_runtime
     context.odoo_uid = 29
@@ -1132,7 +1234,8 @@ async def test_show_optional_menu_recovers_saved_draft_without_new_quote(quote_r
     assert menu.inline_keyboard == first_menu.inline_keyboard
     saved = workflow.session(context)['active_draft']
     assert saved['draft_id'] == original['draft_id']
-    assert saved['quotation_data'] == original['quotation_data']
+    assert saved['quotation_data'] == {**original['quotation_data'],
+                                       'optional_fields': {'user_id': context.odoo_uid}}
     assert confirmations.latest_draft_confirmation(user_id=1, chat_id=7,
         telegram_binding_id='fixture-binding', draft_id=original['draft_id']) is None
 
@@ -1183,7 +1286,7 @@ async def test_optional_buttons_bind_to_current_draft_and_step(quote_runtime, mo
     context, _, confirmations = quote_runtime
     _complete_optional_fixture(context)
     menu = await quote_optional.ensure(context, workflow.session(context)['active_draft'])
-    assert 'Chọn các mục muốn bổ sung hoặc bấm Bỏ qua để tiếp tục.' in menu
+    assert 'Bấm Bỏ qua để giữ nguyên thông tin hiện tại và tiếp tục.' in menu
     first_token = menu.inline_keyboard[0][0]['callback_data'].split(':', 1)[1]
     assert menu.inline_keyboard[0][0]['text'] == 'Bỏ qua'
     async def optional_rpc(_context, _method, _path, params):
@@ -1240,7 +1343,7 @@ async def test_optional_skip_one_field_keeps_prior_choice_and_old_draft_button_i
     second = (await quote_optional.handle('Có', context, workflow.session(context)))[0]
     token = second.inline_keyboard[0][0]['callback_data'].split(':', 1)[1]
     summary = (await quote_optional.handle('/quote_skip ' + token, context, workflow.session(context)))[0]
-    assert 'Chữ ký online: Có' in summary
+    assert 'Chữ ký online: Bật' in summary
     assert workflow.session(context)['active_draft']['quotation_data']['optional_fields'] == {'require_signature': True}
     await collector.collect({'action': 'start'}, context)
     assert 'đã cũ' in (await quote_optional.handle('/quote_skip ' + old_menu_token,
@@ -1288,7 +1391,7 @@ async def test_optional_skip_one_add_more_and_keep_explicit_false(quote_runtime,
     preview = (await quote_optional.handle('Xong', context, workflow.session(context)))[0]
     data = workflow.session(context)['active_draft']['quotation_data']['optional_fields']
     assert data == {'require_payment': False, 'client_order_ref': 'REF-123', 'user_id': context.odoo_uid}
-    assert 'Thanh toán online: Không' in preview
+    assert 'Thanh toán online: Tắt' in preview
     assert (await workflow.prepare(context))[0].confirmation_id == preview.confirmation_id
 
 

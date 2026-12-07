@@ -81,11 +81,12 @@ def quote_details(draft):
     details.extend(f"{label}: {data[name]}" for name, label in labels.items() if name in data)
     details.extend(f"{name}: {value}" for name, value in data.get('custom_fields', {}).items())
     if data.get('optional_fields'):
-        from app.business.quote_optional import BY_FIELD, _label_value
+        from app.business.quote_optional import BY_FIELD, _display
         labels = hints.get('optional_labels', {})
         details.append('Thông tin tùy chọn:')
-        details.extend(f"{BY_FIELD[field]}: {labels.get(field) or _label_value(value)}"
-                       for field, value in data['optional_fields'].items())
+        details.extend(f"{BY_FIELD[field]}: {display}" if display is not None else BY_FIELD[field]
+                       for field in data['optional_fields']
+                       for display in [_display(draft, field)])
     return "\n".join(details)
 
 
