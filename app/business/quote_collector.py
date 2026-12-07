@@ -30,25 +30,25 @@ def state_prompt(draft):
                 '\nTrả lời Có hoặc Không.\n' + quote_details(draft))
     missing = []
     if not data.get('partner_id'):
-        missing.append('chọn khách hàng từ Odoo' if hints.get('customer_query') else 'tên khách hàng')
+        missing.append('TÊN KHÁCH HÀNG')
     if not data.get('pricelist_id'):
-        missing.append('bảng giá từ Odoo')
+        missing.append('BẢNG GIÁ')
     if not data.get('validity_date'):
-        missing.append('ngày hết hạn báo giá')
+        missing.append('NGÀY HẾT HẠN BÁO GIÁ')
     if not data.get('payment_term_id'):
-        missing.append('điều khoản thanh toán')
+        missing.append('ĐIỀU KHOẢN THANH TOÁN')
     if not lines:
-        missing.append('sản phẩm và số lượng')
+        missing.extend(('TÊN SẢN PHẨM', 'SỐ LƯỢNG'))
     for index, line in enumerate(lines, 1):
         if not line.get('product_id'):
-            missing.append(f'dòng {index}: tên hoặc mã sản phẩm')
+            missing.append(f'DÒNG SẢN PHẨM {index}: TÊN SẢN PHẨM')
         if not line.get('quantity'):
-            missing.append(f'dòng {index}: số lượng')
+            missing.append(f'DÒNG SẢN PHẨM {index}: SỐ LƯỢNG')
     if missing:
         question = '\nBạn muốn dùng bảng giá nào trong Odoo?' if not data.get('pricelist_id') else ''
         if not lines:
             question += '\nBạn muốn báo giá sản phẩm nào và số lượng bao nhiêu?'
-        return 'Cần bổ sung: ' + ', '.join(missing) + '.' + question + '\n' + quote_details(draft)
+        return 'CẦN BỔ SUNG:\n' + '\n'.join('- ' + field for field in missing) + question + '\n\n' + quote_details(draft)
     return quote_details(draft)
 
 
@@ -337,7 +337,7 @@ async def _collect(params, context):
             return [state_prompt(previous)]
         return ['Chưa có nháp báo giá.']
     if turn.action == 'confirm':
-        return ['Chọn Xác nhận trên bản xem trước để tạo báo giá.']
+        return ['Chọn Tạo báo giá này trên bản xem trước để tạo bản nháp trên Odoo.']
     if turn.action == 'status':
         return await prepare(context, status_only=True)
     if turn.action == 'explain':

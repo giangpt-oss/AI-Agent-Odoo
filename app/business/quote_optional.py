@@ -1,12 +1,14 @@
 """Optional sale order fields between required facts and creation preview."""
 import copy
 import re
+import secrets
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from app.business.client import request
 from app.business.quote_fallback import plain
 from app.business.workflow import session
+from app.services.confirmation_service import InlineButtonsMessage
 
 
 MENU = (
@@ -40,8 +42,19 @@ def menu_text():
             lines.append(f'{number}. {label}')
             number += 1
         lines.append('')
-    lines.extend(['Nhập số mục muốn bổ sung, ví dụ 7, 12.', 'Nhập 0 hoặc “Bỏ qua” để tiếp tục.'])
+    lines.extend(['Chọn các mục muốn bổ sung hoặc bấm Bỏ qua để tiếp tục.',
+                  'Bạn cũng có thể nhập số mục, ví dụ 7, 12; hoặc nhập 0 / “Bỏ qua”.'])
     return '\n'.join(lines)
+
+
+def _button_message(context, text):
+    draft = session(context).get('active_draft') or {}
+    state = (draft.get('quotation_hints') or {}).get('optional') or {}
+    token = state.get('button_token')
+    if not token or state.get('phase') not in ('menu', 'asking'):
+        return text
+    label = 'Bỏ qua' if state['phase'] == 'menu' else 'Bỏ qua mục này'
+    return InlineButtonsMessage(str(text), [[{'text': label, 'callback_data': 'qskip:' + token}]])
 
 
 def _save(context, draft, previous):
@@ -193,26 +206,39 @@ async def ensure(context, draft):
     state = draft.get('quotation_hints', {}).get('optional')
     if state is None:
         updated = copy.deepcopy(draft)
-        updated['quotation_hints']['optional'] = {'phase': 'menu', 'queue': []}
+        updated['quotation_hints']['optional'] = {'phase': 'menu', 'queue': [],
+                                                   'button_token': secrets.token_hex(12)}
         if not _save(context, updated, draft):
             return 'Nháp vừa thay đổi. Hãy xem lại trước khi tiếp tục.'
-        return menu_text()
+        return _button_message(context, menu_text())
+    if state.get('phase') in ('menu', 'asking') and not state.get('button_token'):
+        updated = copy.deepcopy(draft)
+        updated['quotation_hints']['optional']['button_token'] = secrets.token_hex(12)
+        if not _save(context, updated, draft):
+            return 'Nháp vừa thay đổi. Hãy xem lại trước khi tiếp tục.'
     if state['phase'] == 'done':
         return None
     if state['phase'] == 'menu':
-        return menu_text()
+        return _button_message(context, menu_text())
     if state['phase'] == 'summary':
         return _summary(draft)
     field = state['queue'][0]
     _, question = await _question(context, field)
-    return question
+    return _button_message(context, question)
 
 
-async def handle(text, context, session_ctx):
+async def _handle_core(text, context, session_ctx):
     active = (session_ctx or {}).get('active_draft') or {}
+    if text.startswith('/quote_skip ') and active.get('draft_type') != 'quotation':
+        return ['Nút bỏ qua này đã cũ. Hãy mở lại menu tùy chọn của nháp hiện tại.']
     if active.get('draft_type') != 'quotation':
         return None
     state = (active.get('quotation_hints') or {}).get('optional')
+    if text.startswith('/quote_skip '):
+        token = text.split(' ', 1)[1].strip()
+        if not state or not secrets.compare_digest(token, state.get('button_token') or '') or state.get('phase') not in ('menu', 'asking'):
+            return ['Nút bỏ qua này đã cũ. Hãy mở lại menu tùy chọn của nháp hiện tại.']
+        text = 'Bỏ qua' if state['phase'] == 'menu' else 'Bỏ qua mục này'
     if not state:
         return None
     from app.business.quote_local import requests_fresh_quote
@@ -225,7 +251,7 @@ async def handle(text, context, session_ctx):
     draft = copy.deepcopy(active)
     current = draft['quotation_hints']['optional']
     if phase == 'done':
-        current.update(phase='menu', queue=[], candidates=[])
+        current.update(phase='menu', queue=[], candidates=[], button_token=secrets.token_hex(12))
         if not _save(context, draft, active):
             return ['Nháp vừa thay đổi. Hãy thử lại.']
         return [menu_text()]
@@ -249,6 +275,7 @@ async def handle(text, context, session_ctx):
         current['queue'] = [FIELDS[number - 1][0] for number in numbers]
         current['phase'] = 'asking'
         current['candidates'] = []
+        current['button_token'] = secrets.token_hex(12)
         field = current['queue'][0]
         if field == 'incoterm_location' and not draft['quotation_data'].get('optional_fields', {}).get('incoterm'):
             current['queue'].insert(0, 'incoterm')
@@ -267,7 +294,7 @@ async def handle(text, context, session_ctx):
             from app.business.workflow import prepare
             return await prepare(context)
         if normalized in ('them muc khac', 'bo sung muc khac'):
-            current.update(phase='menu', queue=[], candidates=[])
+            current.update(phase='menu', queue=[], candidates=[], button_token=secrets.token_hex(12))
             if not _save(context, draft, active):
                 return ['Nháp vừa thay đổi. Hãy thử lại.']
             return [menu_text()]
@@ -291,6 +318,7 @@ async def handle(text, context, session_ctx):
     current['queue'].pop(0)
     current['candidates'] = []
     if current['queue']:
+        current['button_token'] = secrets.token_hex(12)
         next_field = current['queue'][0]
         _, question = await _question(context, next_field)
         if not _save(context, draft, active):
@@ -300,6 +328,13 @@ async def handle(text, context, session_ctx):
     if not _save(context, draft, active):
         return ['Nháp vừa thay đổi. Hãy thử lại.']
     return [notice + _summary(draft)]
+
+
+async def handle(text, context, session_ctx):
+    messages = await _handle_core(text, context, session_ctx)
+    if messages is None:
+        return None
+    return [_button_message(context, message) for message in messages]
 
 
 def _saved_value_text(text, field):

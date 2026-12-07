@@ -111,7 +111,7 @@ async def status_for(context, draft, confirmations, refresh=True):
         expiry = datetime.fromisoformat(conf['expires_at'])
         if expiry <= datetime.now(UTC):
             return 'Trạng thái: Xác nhận đã hết hạn. Nháp được giữ. Bạn có thể yêu cầu xem trước lại để nhận xác nhận mới.'
-        return 'Trạng thái: Chờ xác nhận tạo báo giá. Chọn Xác nhận hoặc Từ chối trên bản xem trước.'
+        return 'Trạng thái: Chờ xác nhận tạo báo giá. Chọn Tạo báo giá này hoặc Huỷ tạo báo giá trên bản xem trước.'
     if status == 'failed':
         return quotation_failure_message(conf.get('error_message'), json.loads(conf.get('result_json') or '{}'))
     return 'Trạng thái: Đã hủy yêu cầu tạo báo giá. Nháp được giữ; có thể sửa hoặc xem trước lại.'

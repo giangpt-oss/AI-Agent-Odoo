@@ -5,15 +5,24 @@ from datetime import datetime, UTC
 from pathlib import Path
 from typing import List, Optional
 
-from app.services.confirmation_service import ConfirmationPreview
+from app.services.confirmation_service import ConfirmationPreview, InlineButtonsMessage
 from app.services.file_service import file_service
 
 logger = logging.getLogger(__name__)
 
 
 def decode_messages(messages_json: str) -> list[str]:
-    return [ConfirmationPreview(item["text"], item["confirmation_id"]) if isinstance(item, dict) else item
-            for item in json.loads(messages_json)]
+    messages = []
+    for item in json.loads(messages_json):
+        if isinstance(item, dict) and item.get('confirmation_id'):
+            labels = item.get('button_labels')
+            messages.append(ConfirmationPreview(item['text'], item['confirmation_id'],
+                                                tuple(labels) if labels else None))
+        elif isinstance(item, dict) and item.get('inline_keyboard'):
+            messages.append(InlineButtonsMessage(item['text'], item['inline_keyboard']))
+        else:
+            messages.append(item)
+    return messages
 
 
 class TurnLedger:
@@ -106,8 +115,11 @@ class TurnLedger:
         """Ghi nhận turn đã hoàn thành cùng danh sách messages trả về."""
         now = datetime.now(UTC).isoformat()
         messages_json = json.dumps([
-            {"text": message, "confirmation_id": message.confirmation_id}
+            {"text": message, "confirmation_id": message.confirmation_id,
+             "button_labels": message.button_labels}
             if isinstance(message, ConfirmationPreview) else message
+            if not isinstance(message, InlineButtonsMessage) else
+            {"text": str(message), "inline_keyboard": message.inline_keyboard}
             for message in messages
         ], ensure_ascii=False)
         with sqlite3.connect(self.db_path) as conn:

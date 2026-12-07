@@ -2,6 +2,7 @@
 import asyncio
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -89,9 +90,22 @@ def test_six_groups_are_requested_without_guessing_pricelist_from_customer():
              'quotation_hints': {'partner_label': 'Bệnh viện An Phát'}}
     prompt = collector.state_prompt(draft)
     assert 'Bạn muốn dùng bảng giá nào trong Odoo?' in prompt
-    assert 'ngày hết hạn báo giá' in prompt
-    assert 'điều khoản thanh toán' in prompt
+    assert '- NGÀY HẾT HẠN BÁO GIÁ' in prompt
+    assert '- ĐIỀU KHOẢN THANH TOÁN' in prompt
     assert 'Bảng giá: chưa chọn' in prompt
+
+
+def test_missing_quote_fields_are_one_per_line_and_identify_product_rows():
+    draft = {'quotation_data': {'lines': [{}, {'product_id': 22, 'quantity': 2},
+                                          {'product_id': 23}]}, 'quotation_hints': {}}
+    prompt = collector.state_prompt(draft)
+    assert prompt.startswith('CẦN BỔ SUNG:\n- TÊN KHÁCH HÀNG\n- BẢNG GIÁ\n'
+                             '- NGÀY HẾT HẠN BÁO GIÁ\n- ĐIỀU KHOẢN THANH TOÁN\n'
+                             '- DÒNG SẢN PHẨM 1: TÊN SẢN PHẨM\n'
+                             '- DÒNG SẢN PHẨM 1: SỐ LƯỢNG\n'
+                             '- DÒNG SẢN PHẨM 3: SỐ LƯỢNG')
+    assert 'DÒNG SẢN PHẨM 2' not in prompt
+    assert '\n\nKhách hàng:' in prompt
 
 
 @pytest.mark.parametrize('text,products', [
@@ -1063,6 +1077,76 @@ async def test_optional_skip_all_and_invalid_menu_do_not_set_defaults(quote_runt
     preview = (await quote_optional.handle('Bỏ qua', context, workflow.session(context)))[0]
     assert preview.confirmation_id
     assert 'optional_fields' not in workflow.session(context)['active_draft']['quotation_data']
+
+
+@pytest.mark.asyncio
+async def test_optional_buttons_bind_to_current_draft_and_step(quote_runtime, monkeypatch):
+    context, _, confirmations = quote_runtime
+    _complete_optional_fixture(context)
+    menu = await quote_optional.ensure(context, workflow.session(context)['active_draft'])
+    assert 'Chọn các mục muốn bổ sung hoặc bấm Bỏ qua để tiếp tục.' in menu
+    first_token = menu.inline_keyboard[0][0]['callback_data'].split(':', 1)[1]
+    assert menu.inline_keyboard[0][0]['text'] == 'Bỏ qua'
+    async def optional_rpc(_context, _method, _path, params):
+        return {'available': True, 'type': 'boolean', 'options': []}
+    monkeypatch.setattr(quote_optional, 'request', optional_rpc)
+    asked = (await quote_optional.handle('3, 4', context, workflow.session(context)))[0]
+    assert asked.inline_keyboard[0][0]['text'] == 'Bỏ qua mục này'
+    second_token = asked.inline_keyboard[0][0]['callback_data'].split(':', 1)[1]
+    assert second_token != first_token
+    other_chat = replace(context, chat_id=8, telegram_user_id=8)
+    assert 'đã cũ' in (await quote_optional.handle('/quote_skip ' + second_token,
+        other_chat, workflow.session(other_chat)))[0]
+    stale = (await quote_optional.handle('/quote_skip ' + first_token, context, workflow.session(context)))[0]
+    assert 'đã cũ' in stale
+    assert workflow.session(context)['active_draft']['quotation_hints']['optional']['queue'] == ['require_signature', 'require_payment']
+    next_question = (await quote_optional.handle('/quote_skip ' + second_token, context, workflow.session(context)))[0]
+    assert 'Đã bỏ qua Chữ ký online' in next_question
+    third_token = next_question.inline_keyboard[0][0]['callback_data'].split(':', 1)[1]
+    assert third_token != second_token
+    assert 'đã cũ' in (await quote_optional.handle('/quote_skip ' + second_token, context, workflow.session(context)))[0]
+    summary = (await quote_optional.handle('/quote_skip ' + third_token, context, workflow.session(context)))[0]
+    assert 'Thông tin tùy chọn đã chọn' in summary
+    assert workflow.session(context)['active_draft']['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 2}]
+    assert confirmations.latest_draft_confirmation(user_id=1, chat_id=7,
+        telegram_binding_id='fixture-binding', draft_id='quote_optional_fixture') is None
+    new_menu = (await quote_optional.handle('Thêm mục khác', context, workflow.session(context)))[0]
+    new_token = new_menu.inline_keyboard[0][0]['callback_data'].split(':', 1)[1]
+    preview = (await quote_optional.handle('/quote_skip ' + new_token, context, workflow.session(context)))[0]
+    assert preview.confirmation_id and preview.button_labels == ('Tạo báo giá này', 'Huỷ tạo báo giá')
+    assert 'Tạo báo giá này' in preview and 'Huỷ tạo báo giá' in preview
+    assert 'đã cũ' in (await quote_optional.handle('/quote_skip ' + new_token, context, workflow.session(context)))[0]
+
+
+@pytest.mark.asyncio
+async def test_optional_skip_cannot_bypass_required_quote_fields(quote_runtime):
+    context, _, _ = quote_runtime
+    await collector.collect({'action': 'start'}, context)
+    result = await quote_optional.handle('/quote_skip ' + 'a' * 24, context, workflow.session(context))
+    assert 'đã cũ' in result[0]
+    assert workflow.session(context)['active_draft']['quotation_data'].get('partner_id') is None
+    assert workflow.session(context)['active_draft']['quotation_hints'].get('optional') is None
+
+
+@pytest.mark.asyncio
+async def test_optional_skip_one_field_keeps_prior_choice_and_old_draft_button_is_stale(quote_runtime, monkeypatch):
+    context, _, _ = quote_runtime
+    _complete_optional_fixture(context)
+    menu = await quote_optional.ensure(context, workflow.session(context)['active_draft'])
+    old_menu_token = menu.inline_keyboard[0][0]['callback_data'].split(':', 1)[1]
+    async def optional_rpc(_context, _method, _path, params):
+        return {'available': True, 'type': 'boolean', 'options': []}
+    monkeypatch.setattr(quote_optional, 'request', optional_rpc)
+    await quote_optional.handle('3, 4', context, workflow.session(context))
+    second = (await quote_optional.handle('Có', context, workflow.session(context)))[0]
+    token = second.inline_keyboard[0][0]['callback_data'].split(':', 1)[1]
+    summary = (await quote_optional.handle('/quote_skip ' + token, context, workflow.session(context)))[0]
+    assert 'Chữ ký online: Có' in summary
+    assert workflow.session(context)['active_draft']['quotation_data']['optional_fields'] == {'require_signature': True}
+    await collector.collect({'action': 'start'}, context)
+    assert 'đã cũ' in (await quote_optional.handle('/quote_skip ' + old_menu_token,
+        context, workflow.session(context)))[0]
+    assert workflow.session(context)['active_draft']['quotation_data'].get('partner_id') is None
 
 
 @pytest.mark.asyncio

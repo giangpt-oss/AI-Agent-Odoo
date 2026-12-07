@@ -397,7 +397,10 @@ async def prepare(context, status_only=False) -> list[str]:
             text = latest['preview_text']
             if 'Chờ xác nhận' not in text:
                 text = 'Trạng thái: Chờ xác nhận tạo báo giá.\n' + text
-            return [ConfirmationPreview(text + '\nChọn Xác nhận để tạo báo giá hoặc Từ chối để hủy yêu cầu.', latest['confirmation_id'])]
+            instruction = ('\nKiểm tra thông tin trên, chọn Tạo báo giá này để tạo bản nháp trên Odoo '
+                           'hoặc Huỷ tạo báo giá để huỷ yêu cầu.')
+            return [ConfirmationPreview(text + instruction, latest['confirmation_id'],
+                                        ('Tạo báo giá này', 'Huỷ tạo báo giá'))]
         corrections = quote_corrections(draft, latest)
         if corrections and corrections['missing_fields']:
             return [missing_prompt(corrections)]

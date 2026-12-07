@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from app.core.config import get_settings
 from app.domain.gateway_context import GatewayUserContext, build_gateway_user_context
 from app.providers.tasks.local import LocalTaskProvider
-from app.services.confirmation_service import ConfirmationPreview, OptionButtonsMessage
+from app.services.confirmation_service import ConfirmationPreview, InlineButtonsMessage, OptionButtonsMessage
 from app.services.conversation_history_store import conversation_history_store
 from app.services.llm_client import last_llm_metrics
 from app.services.turn_metrics import turn_metrics_store
@@ -52,7 +52,9 @@ class TelegramTurnResponse(BaseModel):
     messages: List[str]
     attachments: List[AttachmentDescriptor] = Field(default_factory=list)
     confirmation_buttons: dict[int, str] = Field(default_factory=dict)
+    confirmation_labels: dict[int, List[str]] = Field(default_factory=dict)
     option_buttons: dict[int, List[str]] = Field(default_factory=dict)
+    inline_buttons: dict[int, list[list[dict[str, str]]]] = Field(default_factory=dict)
 
 
 def verify_gateway_secret(
@@ -681,8 +683,12 @@ async def handle_telegram_turn(
         messages=messages,
         confirmation_buttons={index: message.confirmation_id for index, message in enumerate(messages)
                               if isinstance(message, ConfirmationPreview)},
+        confirmation_labels={index: list(message.button_labels) for index, message in enumerate(messages)
+                             if isinstance(message, ConfirmationPreview) and message.button_labels},
         option_buttons={index: message.options for index, message in enumerate(messages)
                         if isinstance(message, OptionButtonsMessage) and message.options},
+        inline_buttons={index: message.inline_keyboard for index, message in enumerate(messages)
+                        if isinstance(message, InlineButtonsMessage)},
     )
 
 
