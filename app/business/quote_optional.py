@@ -314,6 +314,8 @@ async def _handle_core(text, context, session_ctx):
                 return [prompt]
             draft['quotation_data'].setdefault('optional_fields', {})[field] = value
             draft['quotation_hints'].setdefault('optional_labels', {})[field] = display
+            if field == 'user_id':
+                draft['quotation_hints']['sale_user_source'] = 'selected'
             notice = ''
     current['queue'].pop(0)
     current['candidates'] = []

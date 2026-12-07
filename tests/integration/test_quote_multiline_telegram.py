@@ -82,6 +82,11 @@ def quote_api(tmp_path, monkeypatch):
         return {"items": [rows[kind]], "exact_match_unique": True}
 
     monkeypatch.setattr(quote_collector, "request", lookup)
+    async def salesperson(ctx, method, path, params=None):
+        assert method == 'GET' and path == 'quotations/salesperson'
+        uid = (params or {}).get('selected_user_id', ctx.odoo_uid)
+        return {'id': uid, 'name': 'Test', 'source': 'creator'}
+    monkeypatch.setattr(workflow, 'request', salesperson)
     # A model response with zero-based line_index is rejected by QuoteTurn.
     monkeypatch.setattr(
         natural_pipeline.natural_pipeline, "_call_gemini_raw",
