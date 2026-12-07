@@ -334,6 +334,8 @@ async def _collect(params, context):
                 if not save(context, recovered, previous):
                     return ['Nháp đã thay đổi. Vui lòng thử lại.']
                 return await collect({'action': 'update'}, context)
+            if (previous.get('quotation_hints', {}).get('optional') or {}).get('phase') in ('menu', 'asking', 'summary'):
+                return await prepare(context)
             return [state_prompt(previous)]
         return ['Chưa có nháp báo giá.']
     if turn.action == 'confirm':

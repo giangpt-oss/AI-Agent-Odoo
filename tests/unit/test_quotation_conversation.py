@@ -1039,6 +1039,26 @@ def _complete_optional_fixture(context):
 
 
 @pytest.mark.asyncio
+async def test_show_optional_menu_recovers_saved_draft_without_new_quote(quote_runtime, monkeypatch):
+    context, _, confirmations = quote_runtime
+    _complete_optional_fixture(context)
+    first_menu = await quote_optional.ensure(context, workflow.session(context)['active_draft'])
+    original = workflow.session(context)['active_draft']
+    pipeline = natural_module.NaturalPipeline()
+    monkeypatch.setattr(pipeline, '_dispatch_quote_turn', AsyncMock(side_effect=AssertionError('No LLM route')))
+    decision = await pipeline.analyze_input('xem lại menu tùy chọn', context, workflow.session(context))
+    assert decision.tool_name == 'sales.quotation.collect'
+    assert decision.parameters == {'action': 'show'}
+    menu = (await collector.collect(decision.parameters, context))[0]
+    assert menu.inline_keyboard == first_menu.inline_keyboard
+    saved = workflow.session(context)['active_draft']
+    assert saved['draft_id'] == original['draft_id']
+    assert saved['quotation_data'] == original['quotation_data']
+    assert confirmations.latest_draft_confirmation(user_id=1, chat_id=7,
+        telegram_binding_id='fixture-binding', draft_id=original['draft_id']) is None
+
+
+@pytest.mark.asyncio
 async def test_optional_menu_seven_twelve_and_skip_preserve_required_facts(quote_runtime, monkeypatch):
     context, _, confirmations = quote_runtime
     _complete_optional_fixture(context)
