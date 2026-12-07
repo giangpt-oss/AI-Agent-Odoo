@@ -462,19 +462,21 @@ async def prepare(context, status_only=False) -> list[str]:
         return [await ask_pricelist(context, draft)]
     if not payload.get('partner_id') or not payload.get('pricelist_id') or not payload.get('validity_date') or not payload.get('payment_term_id') or draft.get('quotation_hints', {}).get('pricelist_lookup_pending') or not payload.get('lines') or any(not line.get('product_id') or not line.get('quantity') for line in payload['lines']):
         return [state_prompt(draft)]
-    from app.business.quote_optional import ensure as ensure_optional, hydrate_defaults
+    from app.business.quote_optional import default_signature, ensure as ensure_optional, hydrate_defaults
     draft, sale_error = await resolve_quote_salesperson(context, draft)
     if sale_error:
         return [sale_error]
     options = draft['quotation_data'].get('optional_fields') or {}
-    signature = [draft['quotation_data'].get('partner_id'), draft['quotation_data'].get('company_id'),
-                 options.get('user_id')]
+    signature = default_signature(draft)
     if (draft.get('quotation_hints') or {}).get('optional_default_context') != signature:
         params = {}
         if draft['quotation_data'].get('company_id'):
             params['company_id'] = draft['quotation_data']['company_id']
         if options.get('user_id'):
             params['selected_user_id'] = options['user_id']
+        for field in ('partner_id', 'pricelist_id', 'payment_term_id', 'fiscal_position_id'):
+            if draft['quotation_data'].get(field):
+                params[field] = draft['quotation_data'][field]
         remote = await request(context, 'GET', 'quotations/optional-defaults', params)
         draft, default_error = await hydrate_defaults(context, draft, remote)
         if default_error:

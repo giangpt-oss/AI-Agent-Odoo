@@ -153,6 +153,44 @@ def test_show_menu_without_active_draft_explains_state(optional_menu_turn):
     assert calls == []
 
 
+def test_menu_defaults_edit_skip_and_confirmation_payload_through_telegram(optional_menu_turn, monkeypatch):
+    send, draft, seed, confirmations, calls = optional_menu_turn
+    seed('menu')
+    async def odoo_read(ctx, method, path, params=None):
+        calls.append((method, path))
+        assert method == 'GET'
+        if path == 'quotations/salesperson':
+            return {'id': 5, 'name': 'Trần Minh Trúc'}
+        assert path == 'quotations/optional-defaults'
+        assert params['partner_id'] == 11 and params['pricelist_id'] == 33
+        assert params['payment_term_id'] == 19 and params['selected_user_id'] == 5
+        return {'items': {'team_id': {'value': 31, 'label': 'Đội bán hàng', 'source': 'default'},
+                          'warehouse_id': {'value': 8, 'label': 'Kho chính', 'source': 'default'},
+                          'require_signature': {'value': True, 'label': True, 'source': 'default'},
+                          'require_payment': {'value': True, 'label': True, 'source': 'default'}}}
+    monkeypatch.setattr(workflow, 'request', odoo_read)
+    menu = send(10, 'xem lại menu tùy chọn')
+    text = menu['messages'][0]
+    assert '2. Bộ phận sales: Đội bán hàng' in text
+    assert '3. Chữ ký online: Bật' in text
+    assert '4. Thanh toán online: Tắt' in text  # explicit False wins
+    assert '8. Kho hàng: Kho chính' in text
+    send(11, '3')
+    send(12, 'Không')
+    reopened = send(13, 'xem lại menu tùy chọn')
+    assert '3. Chữ ký online: Tắt' in reopened['messages'][0]
+    token = reopened['inline_buttons']['0'][0][0]['callback_data'].split(':', 1)[1]
+    preview = send(14, '/quote_skip ' + token)
+    assert 'Chữ ký online: Tắt' in preview['messages'][0]
+    assert 'Bộ phận sales: Đội bán hàng' in preview['messages'][0]
+    confirmation = confirmations.latest_draft_confirmation(user_id=42, chat_id=77,
+        telegram_binding_id='fixture', draft_id=draft()['draft_id'])
+    payload = json.loads(confirmation['arguments_json'])['optional_fields']
+    assert payload['user_id'] == 5 and payload['team_id'] == 31 and payload['warehouse_id'] == 8
+    assert payload['require_signature'] is False and payload['require_payment'] is False
+    assert all(method == 'GET' for method, _ in calls)
+
+
 def test_tao_giup_minh_goes_through_quote_collector(tmp_path, monkeypatch):
     settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
         GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')

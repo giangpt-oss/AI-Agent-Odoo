@@ -34,10 +34,11 @@ BY_FIELD = {field: label for field, label in FIELDS}
 
 
 def _display(draft, field):
-    options = (draft.get('quotation_data') or {}).get('optional_fields') or {}
-    if field not in options:
+    data = draft.get('quotation_data') or {}
+    options = data.get('optional_fields') or {}
+    if field not in options and field not in data:
         return None
-    value = options[field]
+    value = options[field] if field in options else data[field]
     if value is None or value == '' or (value is False and field not in ('require_signature', 'require_payment')):
         return None
     if field in ('require_signature', 'require_payment'):
@@ -104,12 +105,19 @@ def _save(context, draft, previous):
     return save(context, draft, previous)
 
 
+def default_signature(draft):
+    data = draft.get('quotation_data') or {}
+    options = data.get('optional_fields') or {}
+    return [data.get('company_id'), data.get('partner_id'), options.get('user_id'),
+            data.get('pricelist_id'), data.get('payment_term_id'), data.get('fiscal_position_id'),
+            [[line.get('product_id'), line.get('quantity')]
+             for line in data.get('lines') or []]]
+
+
 async def hydrate_defaults(context, draft, remote):
     """Freeze verified Odoo defaults so menu, preview and create agree."""
     hints = draft.get('quotation_hints') or {}
-    data = draft.get('quotation_data') or {}
-    options = data.get('optional_fields') or {}
-    signature = [data.get('partner_id'), data.get('company_id'), options.get('user_id')]
+    signature = default_signature(draft)
     if hints.get('optional_default_context') == signature:
         return draft, None
     valid = remote.get('status') != 'error' and isinstance(remote.get('items'), dict)
@@ -128,6 +136,12 @@ async def hydrate_defaults(context, draft, remote):
             continue
         value, label = item.get('value'), item.get('label')
         if label is None or value is None:
+            continue
+        if field in updated['quotation_data']:
+            if value == updated['quotation_data'][field]:
+                labels[field] = str(label)
+            else:
+                labels.pop(field, None)
             continue
         if field == 'commitment_date':
             try:
