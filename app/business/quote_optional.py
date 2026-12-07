@@ -319,6 +319,8 @@ async def ensure(context, draft):
 
 async def _handle_core(text, context, session_ctx):
     active = (session_ctx or {}).get('active_draft') or {}
+    if plain(text).strip() in ('xem lai menu tuy chon', 'xem menu tuy chon'):
+        return None  # Route through collect/show so old confirmations and draft state are checked.
     if text.startswith('/quote_skip ') and active.get('draft_type') != 'quotation':
         return ['Nút bỏ qua này đã cũ. Hãy mở lại menu tùy chọn của nháp hiện tại.']
     if active.get('draft_type') != 'quotation':

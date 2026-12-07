@@ -704,11 +704,11 @@ class NaturalPipeline:
                 plain_text,
             )
         )
+        if get_settings().ENABLE_QUOTATIONS and plain_text.strip() in ('xem lai menu tuy chon', 'xem menu tuy chon'):
+            return IntentAnalysisResult(intent_type=IntentType.READ,
+                                        tool_name='sales.quotation.collect',
+                                        parameters={'action': 'show'})
         if get_settings().ENABLE_QUOTATIONS and active.get('draft_type') == 'quotation':
-            if plain_text.strip() in ('xem lai menu tuy chon', 'xem menu tuy chon'):
-                return IntentAnalysisResult(intent_type=IntentType.READ,
-                                            tool_name='sales.quotation.collect',
-                                            parameters={'action': 'show'})
             return await self._dispatch_quote_turn(clean_text, context, session_context)
         if getattr(get_settings(), "ENABLE_TWO_STAGE_ROUTER", False):
             routed = await self._route_two_stage(clean_text, context, session_context)

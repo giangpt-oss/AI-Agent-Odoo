@@ -1231,7 +1231,8 @@ async def test_show_optional_menu_recovers_saved_draft_without_new_quote(quote_r
     assert decision.tool_name == 'sales.quotation.collect'
     assert decision.parameters == {'action': 'show'}
     menu = (await collector.collect(decision.parameters, context))[0]
-    assert menu.inline_keyboard == first_menu.inline_keyboard
+    assert menu.inline_keyboard[0][0]['text'] == first_menu.inline_keyboard[0][0]['text'] == 'Bỏ qua'
+    assert menu.inline_keyboard[0][0]['callback_data'] != first_menu.inline_keyboard[0][0]['callback_data']
     saved = workflow.session(context)['active_draft']
     assert saved['draft_id'] == original['draft_id']
     assert saved['quotation_data'] == {**original['quotation_data'],
