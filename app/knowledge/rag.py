@@ -68,6 +68,7 @@ async def _chat_completion(settings, provider, key, model, system_instruction, p
                     {"role": "system", "content": system_instruction},
                     {"role": "user", "content": prompt},
                 ],
+                temperature=0.0,
                 tool_choice="none",
             )
     except (APITimeoutError, TimeoutError):
