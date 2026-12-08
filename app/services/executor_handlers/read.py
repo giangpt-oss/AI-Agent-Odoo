@@ -457,6 +457,25 @@ class ReadHandler:
                 return err
             items = res.get("items", [])
             total_count = res.get("total_count", len(items))
+            if query and not count_only and not in_stock_only and not items:
+                try:
+                    from app.knowledge.drive import answer_from_drive
+
+                    user_q = next(
+                        (
+                            str(t.get("content") or "").strip()
+                            for t in reversed((history or [])[-3:])
+                            if t.get("role") == "user" and str(t.get("content") or "").strip()
+                        ),
+                        "",
+                    ) or f"Thông tin và giá của sản phẩm {query}"
+                    rag_msgs = await answer_from_drive(user_q, context)
+                    if rag_msgs and ("Tệp nguồn trên Google Drive" in rag_msgs[0] or "[Nguồn [" in rag_msgs[0]):
+                        return [
+                            f"Không tìm thấy sản phẩm \"{query}\" trên Odoo, nhưng tìm thấy trong tài liệu Google Drive:\n\n{rag_msgs[0]}"
+                        ]
+                except Exception as exc:
+                    logger.warning("Drive RAG fallback after empty Odoo product search failed: %s", type(exc).__name__)
             self.conversation_history_store.set_last_read_data(
                 context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.products", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
             self.conversation_history_store.set_last_read_data(

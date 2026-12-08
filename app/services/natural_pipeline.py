@@ -28,6 +28,51 @@ def _quote_today(context):
         return datetime.now(ZoneInfo('Asia/Ho_Chi_Minh')).date()
 
 
+_CROSS_DOMAIN_RAG_OR_WORKSPACE_RE = re.compile(
+    r"\b(?:drive|gmail|calendar|docs|sheets|slides|mail|email)\b|"
+    r"quy chế|nội quy|chính sách|sổ tay|tài liệu nội bộ|tài liệu|sơ đồ|hướng dẫn|quy trình|nghiệp vụ|"
+    r"tóm tắt|tom tat|nội dung của|noi dung cua|đọc file|doc file|đọc tệp|doc tep|đọc nội dung|doc noi dung|"
+    r"tìm file|tim file|tìm tài liệu|tim tai lieu|tra cứu tài liệu|tra cuu tai lieu|"
+    r"\b(?:lịch|lich|cuộc họp|cuoc hop)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_cross_domain_for_draft(lower: str, draft_kind: str) -> bool:
+    if not _CROSS_DOMAIN_RAG_OR_WORKSPACE_RE.search(lower):
+        return False
+    if draft_kind == "quotation" and re.search(r"\bbáo giá\b|\bbao gia\b|\bs\d{3,}\b", lower):
+        return False
+    if draft_kind == "purchase" and re.search(r"\bđơn mua\b|\bdon mua\b|\brfq\b|\bp\d{3,}\b|\bnhà cung cấp\b", lower):
+        return False
+    if draft_kind == "stock" and re.search(r"\bphiếu kho\b|\bnhập kho\b|\bxuất kho\b|\bchuyển kho\b", lower):
+        return False
+    return True
+
+
+def _recover_drive_query_from_history(clean_text: str, lower: str, recent_history: list[dict[str, Any]]) -> str | None:
+    if not re.search(r"(?:đọc|doc|tóm tắt|tom tat|xem|tìm|tim).*(?:nội dung|noi dung|file|tệp|tep).*drive", lower):
+        return None
+    stripped = re.sub(
+        r"\b(?:tôi|mình|em|anh|chị|bảo|nói|muốn|nhờ|hãy|giúp|đọc|doc|xem|tìm|tim|tóm tắt|tom tat|"
+        r"nội dung|noi dung|của|file|tệp|tep|tài liệu|trên|trong|google|drive|cơ mà|nhé|nha|ạ|đi|lại)\b",
+        " ",
+        lower,
+    )
+    stripped = re.sub(r"[^\wÀ-ỹ\-./]+", " ", stripped).strip()
+    if len(stripped) >= 2:
+        return clean_text
+    meta_correction = re.compile(r"^(?:không phải|khong phai|đâu phải|dau phai|nhầm rồi|sai rồi|ko phải)", re.I)
+    for turn in reversed(recent_history[-6:]):
+        if turn.get("role") != "user":
+            continue
+        prev = str(turn.get("content") or "").strip()
+        if not prev or prev.startswith("/") or prev.lower() == lower or meta_correction.match(prev):
+            continue
+        return prev
+    return None
+
+
 class NaturalPipeline:
     """Pipeline phân tích ý định và định tuyến hội thoại thống nhất.
     
@@ -77,6 +122,26 @@ class NaturalPipeline:
 
             recent_history = (session_context or {}).get("history") or []
             recent_last_read = (session_context or {}).get("last_read")
+            recovered_drive_q = _recover_drive_query_from_history(clean_text, lower, recent_history)
+            if recovered_drive_q:
+                return IntentAnalysisResult(
+                    intent_type=IntentType.READ,
+                    tool_name="knowledge.query",
+                    parameters={"query": recovered_drive_q},
+                )
+            if (
+                re.match(
+                    r"^(?:(?:hãy|giúp tôi|giúp mình|cho tôi|cho mình)\s+)?"
+                    r"(?:tóm tắt|tom tat|đọc|doc)\s+(?:nội dung|noi dung|file|tệp|tep|tài liệu|tai lieu)\b",
+                    lower,
+                )
+                and not re.search(r"\b(?:email|gmail|mail|thư|thu|báo giá|bao gia|đơn mua|don mua|rfq|lịch|cuộc họp)\b", lower)
+            ):
+                return IntentAnalysisResult(
+                    intent_type=IntentType.READ,
+                    tool_name="knowledge.query",
+                    parameters={"query": clean_text},
+                )
             if not active and ("drive.google.com" in lower or "docs.google.com" in lower):
                 from app.knowledge.drive import drive_reference
                 link_file_id, _ = drive_reference(clean_text)
@@ -139,12 +204,23 @@ class NaturalPipeline:
             from app.business.slot_extractor import extract_draft_slots, try_pair_pending_product
 
             stock_draft = str(active.get('business_action', '')).startswith('business.stock.')
+            purchase_draft = str(active.get('business_action', '')).startswith('business.purchases.')
+            if (stock_draft and _is_cross_domain_for_draft(lower, 'stock')) or (
+                purchase_draft and _is_cross_domain_for_draft(lower, 'purchase')
+            ):
+                topic_context = dict(session_context or {})
+                topic_context.pop("active_draft", None)
+                topic_context.pop("pending_clarification", None)
+                if getattr(get_settings(), "ENABLE_TWO_STAGE_ROUTER", False):
+                    routed = await self._route_two_stage(clean_text, context, topic_context)
+                    if routed is not None:
+                        return routed
+                return await self._dispatch_with_llm(clean_text, context, topic_context)
             if stock_draft:
                 if draft_reply := try_pair_pending_product(clean_text, active):
                     return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.stock_create', parameters=draft_reply)
                 if draft_reply := interpret_stock_draft_reply(clean_text, active):
                     return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.stock_create', parameters=draft_reply)
-            purchase_draft = str(active.get('business_action', '')).startswith('business.purchases.')
             if purchase_draft:
                 from app.business import purchase_optional
                 if purchase_optional.is_active(active):
@@ -225,14 +301,7 @@ class NaturalPipeline:
         #   đều đi qua TurnRouter 2 tầng trước khi chọn tool.
         if (active.get("draft_type") == "quotation" and not clean_text.startswith("/")
                 and getattr(get_settings(), "ENABLE_QUOTATIONS", False)):
-            explicit_workspace = re.search(
-                r"\b(?:drive|gmail|calendar|docs|sheets|slides|mail|email)\b|"
-                r"quy chế|nội quy|chính sách|sổ tay|tài liệu nội bộ|tài liệu|sơ đồ|hướng dẫn|quy trình|nghiệp vụ|"
-                r"\b(?:lịch|lich|cuộc họp|cuoc hop)\b",
-                lower,
-            )
-            quotation_target = re.search(r"\bbáo giá\b|\bs\d{3,}\b", lower)
-            if explicit_workspace and not quotation_target:
+            if _is_cross_domain_for_draft(lower, "quotation"):
                 topic_context = dict(session_context or {})
                 topic_context.pop("active_draft", None)
                 topic_context.pop("pending_clarification", None)
@@ -959,7 +1028,7 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                     return IntentAnalysisResult(intent_type=IntentType.ACTION_CONFIRM, confirmation_id=conf['confirmation_id'])
                 return IntentAnalysisResult(intent_type=IntentType.CLARIFY, clarification_prompt='Báo giá chưa có bản xem trước để xác nhận. Bạn muốn tôi kiểm tra và hiển thị bản xem trước không?')
             if turn.action == 'other':
-                if local_facts:
+                if local_facts and not _is_cross_domain_for_draft(text.lower(), 'quotation'):
                     raise ValueError('Model discarded quotation facts')
                 if not active and re.search(r'\bbao gia\b', quote_plain(text)):
                     return IntentAnalysisResult(intent_type=IntentType.CLARIFY,
@@ -1473,7 +1542,7 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                 isinstance(data, dict)
                 and str(data.get("intent_type") or "").lower() == "read"
                 and not data.get("tool_name")
-                and any(t.name == "knowledge.query" for t in selected)
+                and any(t.name == "knowledge.query" for t in available_tools)
             ):
                 data["tool_name"] = "knowledge.query"
                 params = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
