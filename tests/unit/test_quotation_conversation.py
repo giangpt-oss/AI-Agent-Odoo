@@ -89,23 +89,23 @@ def test_six_groups_are_requested_without_guessing_pricelist_from_customer():
     draft = {'quotation_data': {'partner_id': 1, 'lines': [{'product_id': 2, 'quantity': 2}]},
              'quotation_hints': {'partner_label': 'Bệnh viện An Phát'}}
     prompt = collector.state_prompt(draft)
-    assert 'Bạn muốn dùng bảng giá nào trong Odoo?' in prompt
-    assert '- NGÀY HẾT HẠN BÁO GIÁ' in prompt
-    assert '- ĐIỀU KHOẢN THANH TOÁN' in prompt
-    assert 'Bảng giá: chưa chọn' in prompt
+    assert '- Bảng giá: ' in prompt
+    assert '- Ngày hết hạn báo giá: ' in prompt
+    assert '- Điều khoản thanh toán: ' in prompt
+    assert 'Bảng giá: chưa chọn' not in prompt
 
 
 def test_missing_quote_fields_are_one_per_line_and_identify_product_rows():
     draft = {'quotation_data': {'lines': [{}, {'product_id': 22, 'quantity': 2},
                                           {'product_id': 23}]}, 'quotation_hints': {}}
     prompt = collector.state_prompt(draft)
-    assert prompt.startswith('CẦN BỔ SUNG:\n- TÊN KHÁCH HÀNG\n- BẢNG GIÁ\n'
-                             '- NGÀY HẾT HẠN BÁO GIÁ\n- ĐIỀU KHOẢN THANH TOÁN\n'
-                             '- DÒNG SẢN PHẨM 1: TÊN SẢN PHẨM\n'
-                             '- DÒNG SẢN PHẨM 1: SỐ LƯỢNG\n'
-                             '- DÒNG SẢN PHẨM 3: SỐ LƯỢNG')
-    assert 'DÒNG SẢN PHẨM 2' not in prompt
-    assert '\n\nKhách hàng:' in prompt
+    assert prompt.startswith('Thông tin cần bổ sung:\n- Tên khách hàng: \n- Bảng giá: \n'
+                             '- Ngày hết hạn báo giá: \n- Điều khoản thanh toán: \n'
+                             '- Dòng sản phẩm 1 - Tên sản phẩm: \n'
+                             '- Dòng sản phẩm 1 - Số lượng: \n'
+                             '- Dòng sản phẩm 3 - Số lượng: ')
+    assert 'Dòng sản phẩm 2' not in prompt
+    assert 'Khách hàng: chưa nhập' not in prompt and 'Bảng giá: chưa chọn' not in prompt and 'Điều khoản thanh toán: chưa chọn' not in prompt
 
 
 @pytest.mark.parametrize('text,products', [
@@ -1004,7 +1004,7 @@ def test_general_action_preview_keeps_reference_without_command_templates(quote_
     _, _, confirmations = quote_runtime
     cid, preview = confirmations.create_confirmation(user_id=1, chat_id=7, telegram_binding_id='fixture-binding',
         action='calendar.create', arguments={}, preview_text='Cuộc họp ngày mai')
-    assert cid in preview and 'Cuộc họp ngày mai' in preview
+    assert cid and cid not in preview and 'Cuộc họp ngày mai' in preview
     assert '/confirm' not in preview and '/cancel' not in preview
     assert 'Xác nhận' in preview and 'Từ chối' in preview
 
@@ -1525,7 +1525,7 @@ async def test_unproven_product_guess_matching_pricelist_is_preserved(quote_runt
     from app.business.quote_local import interpret
     assert interpret('đúng', draft) == {'action': 'discard_price_candidate'}
     after = await collector.collect({'action': 'discard_price_candidate'}, context)
-    assert 'Bạn muốn báo giá sản phẩm nào và số lượng bao nhiêu?' in after[0]
+    assert '- Tên sản phẩm: ' in after[0] and '- Số lượng: ' in after[0]
     assert workflow.session(context)['active_draft']['quotation_data']['lines'] == []
 
 

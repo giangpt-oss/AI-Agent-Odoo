@@ -65,7 +65,7 @@ class GatewayAgentDispatcher:
         ]
         if lower_text in bare_agrees:
             return [
-                "Bạn muốn xác nhận hay hủy thao tác nào? Hãy cho biết mã tham chiếu trong bản xem trước."
+                "Bạn muốn xác nhận hay hủy thao tác nào? Vui lòng bấm trực tiếp nút Xác nhận hoặc Từ chối trên bản xem trước."
             ]
 
         # ---------------------------------------------------------

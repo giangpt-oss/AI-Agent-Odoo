@@ -281,7 +281,7 @@ class ReadHandler:
                             google_account_id=context.google_account_id,
                             owner_key=context.owner_key,
                         )
-                return format_result(service_name, result)
+                return format_result(service_name, result, method=params.get("method") if isinstance(params, dict) else None)
             except ValueError as exc:
                 return [f"⚠️ Yêu cầu Workspace chưa hợp lệ: {exc}"]
 

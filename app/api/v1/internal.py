@@ -592,6 +592,11 @@ async def handle_telegram_turn(
                 turn_budget = 60.0
                 turn_deadline = turn_start_time + turn_budget
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
+            elif (intent_res.tool_name or "").startswith("sales.quotation."):
+                turn_budget = 90.0
+                turn_deadline = turn_start_time + turn_budget
+                session_ctx['_turn_deadline'] = turn_deadline
+                turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
 
             # 5. Thực thi trực tiếp qua UnifiedExecutor (không gọi parser phụ lần hai)
             from app.services.unified_executor import unified_executor

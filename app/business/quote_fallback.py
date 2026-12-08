@@ -285,7 +285,10 @@ def extract(text, draft=None, session=None, today=None, strict=False):
         if customer:
             name = original_slice(clause, offsets, *customer.span(1))
             name_norm = plain(name)
-            name_norm = re.sub(r'\s+(?:nhe|a|voi)$', '', name_norm)
+            name_norm = re.sub(r'\s+(?:nhe|nha|a|voi|di|nao|nua|giup)$', '', name_norm).strip()
+            self_pronouns = {'toi', 'minh', 'em', 'anh', 'chi', 'to', 'ta', 'chung toi', 'ben em', 'ben minh'}
+            if name_norm in self_pronouns:
+                continue
             if name and not re.search(r'\b(?:bao gia|may|san pham)\b', name_norm):
                 facts['customer_query'] = name.rstrip(' .,!')
                 continue

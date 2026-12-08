@@ -53,7 +53,7 @@ def _display(draft, field):
 
 def menu_text(draft=None, saved=False):
     draft = draft or {}
-    lines = ["Các mục hiện có trên báo giá. Bạn muốn sửa mục nào?" if saved else
+    lines = ["Ngoài các mục trên bạn muốn sửa mục nào khác?" if saved else
              'Đã đủ thông tin bắt buộc. Bạn có muốn bổ sung mục nào không?', '']
     number = 1
     for group, fields in MENU:
