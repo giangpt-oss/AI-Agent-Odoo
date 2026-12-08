@@ -30,25 +30,25 @@ def state_prompt(draft):
                 '\nTrả lời Có hoặc Không.\n' + quote_details(draft))
     missing = []
     if not data.get('partner_id'):
-        missing.append('chọn khách hàng từ Odoo' if hints.get('customer_query') else 'tên khách hàng')
+        missing.append('TÊN KHÁCH HÀNG')
     if not data.get('pricelist_id'):
-        missing.append('bảng giá từ Odoo')
+        missing.append('BẢNG GIÁ')
     if not data.get('validity_date'):
-        missing.append('ngày hết hạn báo giá')
+        missing.append('NGÀY HẾT HẠN BÁO GIÁ')
     if not data.get('payment_term_id'):
-        missing.append('điều khoản thanh toán')
+        missing.append('ĐIỀU KHOẢN THANH TOÁN')
     if not lines:
-        missing.append('sản phẩm và số lượng')
+        missing.extend(('TÊN SẢN PHẨM', 'SỐ LƯỢNG'))
     for index, line in enumerate(lines, 1):
         if not line.get('product_id'):
-            missing.append(f'dòng {index}: tên hoặc mã sản phẩm')
+            missing.append(f'DÒNG SẢN PHẨM {index}: TÊN SẢN PHẨM')
         if not line.get('quantity'):
-            missing.append(f'dòng {index}: số lượng')
+            missing.append(f'DÒNG SẢN PHẨM {index}: SỐ LƯỢNG')
     if missing:
         question = '\nBạn muốn dùng bảng giá nào trong Odoo?' if not data.get('pricelist_id') else ''
         if not lines:
             question += '\nBạn muốn báo giá sản phẩm nào và số lượng bao nhiêu?'
-        return 'Cần bổ sung: ' + ', '.join(missing) + '.' + question + '\n' + quote_details(draft)
+        return 'CẦN BỔ SUNG:\n' + '\n'.join('- ' + field for field in missing) + question + '\n\n' + quote_details(draft)
     return quote_details(draft)
 
 
@@ -81,11 +81,12 @@ def quote_details(draft):
     details.extend(f"{label}: {data[name]}" for name, label in labels.items() if name in data)
     details.extend(f"{name}: {value}" for name, value in data.get('custom_fields', {}).items())
     if data.get('optional_fields'):
-        from app.business.quote_optional import BY_FIELD, _label_value
+        from app.business.quote_optional import BY_FIELD, _display
         labels = hints.get('optional_labels', {})
         details.append('Thông tin tùy chọn:')
-        details.extend(f"{BY_FIELD[field]}: {labels.get(field) or _label_value(value)}"
-                       for field, value in data['optional_fields'].items())
+        details.extend(f"{BY_FIELD[field]}: {display}" if display is not None else BY_FIELD[field]
+                       for field in data['optional_fields']
+                       for display in [_display(draft, field)])
     return "\n".join(details)
 
 
@@ -327,17 +328,36 @@ async def _collect(params, context):
         label = turn.quotation_name or result.get('name') or result.get('id')
         return [f"Báo giá {label} vẫn đã lưu trên Odoo. Chưa gửi lại được PDF: {remote.get('message') or 'hãy thử lại sau'}. Không tạo báo giá mới."]
     if turn.action == 'show':
-        if previous:
-            recovered = copy.deepcopy(previous)
-            recover_pending_multiline_facts(recovered, session(context).get('history') or [])
-            if recovered != previous:
-                if not save(context, recovered, previous):
-                    return ['Nháp đã thay đổi. Vui lòng thử lại.']
-                return await collect({'action': 'update'}, context)
+        if not previous:
+            return ['Không còn nháp báo giá đang chỉnh sửa trong cuộc trò chuyện này. Hãy bắt đầu nháp mới nếu muốn lập báo giá khác.']
+        if prior and prior['status'] == 'completed':
+            result = json.loads(prior.get('result_json') or '{}')
+            name = result.get('name') or (f"Odoo ID {result['id']}" if result.get('id') else 'này')
+            return [f'Báo giá {name} đã được tạo trên Odoo. Menu tùy chọn của nháp đã xác nhận không còn mở để sửa; dùng nút Chỉnh sửa trên PDF hiện hành nếu cần thay đổi báo giá này.']
+        if prior and prior['status'] in ('executing', 'unknown_result', 'manual_closed_unknown'):
+            return [f"Yêu cầu tạo báo giá {prior['operation_id']} đang ở trạng thái {prior['status']}; chưa thể mở lại menu của nháp này. Hãy kiểm tra kết quả thao tác trước khi chỉnh sửa hoặc tạo lại."]
+        recovered = copy.deepcopy(previous)
+        recover_pending_multiline_facts(recovered, session(context).get('history') or [])
+        if recovered != previous:
+            saved = save(context, recovered, previous)
+            if not saved:
+                return ['Nháp đã thay đổi. Vui lòng thử lại.']
+            previous = saved
+        data = previous['quotation_data']
+        if (not all(data.get(field) for field in ('partner_id', 'pricelist_id', 'validity_date', 'payment_term_id'))
+                or not data.get('lines')
+                or any(not row.get('product_id') or not row.get('quantity') for row in data['lines'])
+                or previous.get('quotation_hints', {}).get('pricelist_lookup_pending')):
             return [state_prompt(previous)]
-        return ['Chưa có nháp báo giá.']
+        reopened = copy.deepcopy(previous)
+        reopened.setdefault('quotation_hints', {})['optional'] = {
+            'phase': 'menu', 'queue': [], 'candidates': [], 'button_token': secrets.token_hex(12)}
+        saved = save(context, reopened, previous)
+        if not saved:
+            return ['Nháp đã thay đổi. Vui lòng thử lại.']
+        return await prepare(context)
     if turn.action == 'confirm':
-        return ['Chọn Xác nhận trên bản xem trước để tạo báo giá.']
+        return ['Chọn Tạo báo giá này trên bản xem trước để tạo bản nháp trên Odoo.']
     if turn.action == 'status':
         return await prepare(context, status_only=True)
     if turn.action == 'explain':

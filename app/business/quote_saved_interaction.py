@@ -68,7 +68,10 @@ async def handle(text, context, session, store, pipeline):
         _pending_store(store, context, {'kind': 'saved_quote_edit', 'token': token,
             'order_id': opened['order_id'], 'name': opened['name'],
             'version': opened['version'], 'company_id': opened.get('company_id'),
-            'lines': opened['lines']})
+            'lines': opened['lines'], 'optional_items': opened.get('optional_items') or {}})
+        if 'optional_items' in opened:
+            from app.business.quote_optional import saved_menu_text
+            return [f"Báo giá {opened['name']}:\n" + saved_menu_text(opened['optional_items'], context)]
         return [f"Bạn muốn sửa gì trên báo giá {opened['name']}?"]
     pending = (session.get('pending_clarification') or {})
     if pending.get('kind') == 'quote_approval_feedback':
@@ -106,7 +109,14 @@ async def handle(text, context, session, store, pipeline):
     named = re.search(r'\bS\d{3,}\b', text, re.I)
     if named and named.group().upper() != pending['name'].upper():
         return [f"Bạn đang sửa báo giá {pending['name']}. Hãy bấm Chỉnh sửa trên PDF của {named.group().upper()} nếu muốn đổi báo giá khác."]
-    from app.business.quote_optional import handle_saved as handle_saved_optional
+    from app.business.quote_optional import FIELDS, _numbers, handle_saved as handle_saved_optional
+    optional_numbers = _numbers(text)
+    if not pending.get('optional_field') and not pending.get('term_options') and optional_numbers:
+        if len(optional_numbers) != 1 or not 1 <= optional_numbers[0] <= len(FIELDS):
+            return ['Khi sửa báo giá đã lưu, hãy chọn một mục từ 1 đến 19 trên PDF hiện tại.']
+        pending['optional_field'] = FIELDS[optional_numbers[0] - 1][0]
+        _pending_store(store, context, pending)
+        return await handle_saved_optional('', context, pending, store)
     optional_reply = await handle_saved_optional(text, context, pending, store)
     if optional_reply is not None:
         return optional_reply

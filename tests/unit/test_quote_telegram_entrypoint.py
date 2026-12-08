@@ -1,15 +1,194 @@
 """The real Telegram turn endpoint must route quotation creation to the collector."""
+import json
+import sqlite3
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api.v1 import internal
-from app.business import quote_collector, workflow
+from app.business import quote_collector, quote_optional, workflow
 from app.core.config import Settings
 from app.main import create_application
 from app.services import natural_pipeline
 from app.services.conversation_history_store import ConversationHistoryStore
+from app.services.confirmation_service import ConfirmationService
 from app.services.turn_ledger import TurnLedger
+
+
+@pytest.fixture(autouse=True)
+def quotation_registry_for_explicit_test_settings(monkeypatch):
+    # The process-global registry was built at import time, before each test's
+    # explicit Settings(ENABLE_QUOTATIONS=True) is constructed.
+    from app.business.tools import register
+    from app.domain.tool_registry import ToolRegistry
+    from app.services.unified_executor import unified_executor
+
+    registry = ToolRegistry()
+    register(registry, reporting=False, quotation=True)
+    monkeypatch.setattr(unified_executor, 'registry', registry)
+
+
+@pytest.fixture
+def optional_menu_turn(tmp_path, monkeypatch):
+    settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+    store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
+    confirmations = ConfirmationService(tmp_path / 'confirmations.db')
+    for module in (quote_collector, workflow):
+        monkeypatch.setattr(module, 'store', store)
+        monkeypatch.setattr(module, 'confirmation_service', confirmations)
+    monkeypatch.setattr(internal, 'conversation_history_store', store)
+    monkeypatch.setattr(internal, 'turn_ledger', TurnLedger(tmp_path / 'turns.db'))
+    monkeypatch.setattr(internal, 'get_settings', lambda: settings)
+    monkeypatch.setattr(natural_pipeline, 'get_settings', lambda: settings)
+    monkeypatch.setattr('app.core.config.get_settings', lambda: settings)
+    monkeypatch.setattr(natural_pipeline.NaturalPipeline, '_call_gemini_raw',
+                        AsyncMock(side_effect=AssertionError('menu does not need LLM')))
+    async def identity(telegram_user_id, chat_id):
+        return {'status': 'OK', 'contract_version': 'v2', 'user_id': 42, 'name': 'Sale',
+                'tenant': 'https://odoo.invalid', 'database': 'fixture', 'odoo_uid': 5,
+                'telegram_user_id': telegram_user_id, 'chat_id': chat_id,
+                'telegram_binding_id': 'fixture', 'permissions': ['sales.create']}
+    monkeypatch.setattr(internal.gateway_client, 'resolve_identity', identity)
+    calls = []
+    async def odoo_read(ctx, method, path, params=None):
+        calls.append((method, path))
+        assert method == 'GET'
+        if path == 'quotations/salesperson':
+            return {'id': 5, 'name': 'Trần Minh Trúc'}
+        assert path == 'quotations/optional-defaults'
+        return {'items': {}}
+    async def optional_metadata(_ctx, method, path, params):
+        calls.append((method, path))
+        assert method == 'GET' and path == 'quotations/optional-metadata'
+        return {'available': True, 'type': 'boolean', 'options': []}
+    monkeypatch.setattr(workflow, 'request', odoo_read)
+    monkeypatch.setattr(quote_optional, 'request', optional_metadata)
+    client = TestClient(create_application(settings=settings))
+    def send(number, text):
+        response = client.post('/internal/v1/telegram/turn', headers={
+            'Authorization': 'Bearer test_gateway_secret_for_quote_turn_12345'}, json={
+            'request_id': f'optional-reopen-{number}', 'gateway_user_id': 42,
+            'telegram_user_id': 77, 'chat_id': 77, 'telegram_binding_id': 'fixture',
+            'text': text})
+        assert response.status_code == 200
+        return response.json()
+    def draft():
+        return store.get_session('https://odoo.invalid', 42, 77, 'fixture',
+                                 database='fixture')['active_draft']
+    def seed(phase):
+        return store.set_active_draft('https://odoo.invalid', 42, 77, 'fixture', {
+            'draft_type': 'quotation', 'draft_id': 'quote_reopen_fixture', 'version': 1,
+            'content': 'Báo giá nháp', 'quotation_data': {
+                'partner_id': 11, 'pricelist_id': 33, 'validity_date': '2027-01-06',
+                'payment_term_id': 19, 'lines': [{'product_id': 22, 'quantity': 3}],
+                'optional_fields': {'user_id': 5, 'require_payment': False}},
+            'quotation_hints': {'partner_label': 'Khách giả', 'pricelist_label': 'Thương mại',
+                'payment_term_label': 'Thanh toán ngay', 'product_label_1': 'Sản phẩm giả',
+                'optional_labels': {'user_id': 'Trần Minh Trúc'}, 'sale_user_source': 'creator',
+                'optional': {'phase': phase, 'queue': [], 'button_token': 'old-token'}}},
+            database='fixture')
+    return send, draft, seed, confirmations, calls
+
+
+@pytest.mark.parametrize('phase', ['menu', 'done', 'summary'])
+def test_reopen_optional_menu_through_telegram_and_select_number(optional_menu_turn, phase):
+    send, draft, seed, _confirmations, calls = optional_menu_turn
+    before = seed(phase)
+    reply = send(1, 'xem lại menu tùy chọn')
+    text = reply['messages'][0]
+    assert all(group in text for group in ('BÁN HÀNG', 'GIAO HÀNG', 'XUẤT HÓA ĐƠN', 'THEO DÕI'))
+    assert all(f'{number}. ' in text for number in range(1, 20))
+    assert '1. Nhân viên sales: Trần Minh Trúc' in text
+    assert '4. Thanh toán online: Tắt' in text
+    assert reply['inline_buttons']['0'][0][0]['text'] == 'Bỏ qua'
+    assert draft()['draft_id'] == before['draft_id']
+    assert draft()['quotation_data'] == before['quotation_data']
+    question = send(2, '3')
+    assert 'Chữ ký online' in question['messages'][0]
+    assert draft()['quotation_hints']['optional']['phase'] == 'asking'
+    assert draft()['quotation_hints']['optional']['queue'] == ['require_signature']
+    assert all(method == 'GET' for method, _ in calls)
+
+
+def test_reopen_after_pending_confirmation_cancels_old_button_and_skip_keeps_facts(optional_menu_turn):
+    send, draft, seed, confirmations, calls = optional_menu_turn
+    before = seed('done')
+    old_cid, _ = confirmations.create_confirmation(user_id=42, chat_id=77,
+        telegram_binding_id='fixture', action='sales.quotation.create',
+        arguments=before['quotation_data'], preview_text='Chờ xác nhận tạo báo giá',
+        draft_id=before['draft_id'], draft_version=before['version'])
+    menu = send(3, 'xem lại menu tùy chọn')
+    assert confirmations.get_confirmation(old_cid)['status'] == 'cancelled'
+    token = menu['inline_buttons']['0'][0][0]['callback_data'].split(':', 1)[1]
+    summary = send(4, '/quote_skip ' + token)
+    assert 'Chờ xác nhận tạo báo giá' in str(summary)
+    assert draft()['quotation_data'] == before['quotation_data']
+    assert all(method == 'GET' for method, _ in calls)
+
+
+def test_completed_quote_does_not_reopen_old_draft(optional_menu_turn):
+    send, draft, seed, confirmations, calls = optional_menu_turn
+    before = seed('done')
+    cid, _ = confirmations.create_confirmation(user_id=42, chat_id=77,
+        telegram_binding_id='fixture', action='sales.quotation.create',
+        arguments=before['quotation_data'], preview_text='Chờ xác nhận tạo báo giá',
+        draft_id=before['draft_id'], draft_version=before['version'])
+    with sqlite3.connect(confirmations.db_path) as db:
+        db.execute('update pending_confirmations set status=?, result_json=? where confirmation_id=?',
+                   ('completed', json.dumps({'id': 152, 'name': 'S00153'}), cid))
+    answer = send(5, 'xem lại menu tùy chọn')
+    assert 'S00153 đã được tạo trên Odoo' in str(answer)
+    assert 'BÁN HÀNG' not in str(answer)
+    assert draft()['version'] == before['version']
+    assert calls == []
+
+
+def test_show_menu_without_active_draft_explains_state(optional_menu_turn):
+    send, _draft, _seed, _confirmations, calls = optional_menu_turn
+    answer = send(6, 'xem lại menu tùy chọn')
+    assert 'Không còn nháp báo giá đang chỉnh sửa' in answer['messages'][0]
+    assert answer['inline_buttons'] == {}
+    assert calls == []
+
+
+def test_menu_defaults_edit_skip_and_confirmation_payload_through_telegram(optional_menu_turn, monkeypatch):
+    send, draft, seed, confirmations, calls = optional_menu_turn
+    seed('menu')
+    async def odoo_read(ctx, method, path, params=None):
+        calls.append((method, path))
+        assert method == 'GET'
+        if path == 'quotations/salesperson':
+            return {'id': 5, 'name': 'Trần Minh Trúc'}
+        assert path == 'quotations/optional-defaults'
+        assert params['partner_id'] == 11 and params['pricelist_id'] == 33
+        assert params['payment_term_id'] == 19 and params['selected_user_id'] == 5
+        return {'items': {'team_id': {'value': 31, 'label': 'Đội bán hàng', 'source': 'default'},
+                          'warehouse_id': {'value': 8, 'label': 'Kho chính', 'source': 'default'},
+                          'require_signature': {'value': True, 'label': True, 'source': 'default'},
+                          'require_payment': {'value': True, 'label': True, 'source': 'default'}}}
+    monkeypatch.setattr(workflow, 'request', odoo_read)
+    menu = send(10, 'xem lại menu tùy chọn')
+    text = menu['messages'][0]
+    assert '2. Bộ phận sales: Đội bán hàng' in text
+    assert '3. Chữ ký online: Bật' in text
+    assert '4. Thanh toán online: Tắt' in text  # explicit False wins
+    assert '8. Kho hàng: Kho chính' in text
+    send(11, '3')
+    send(12, 'Không')
+    reopened = send(13, 'xem lại menu tùy chọn')
+    assert '3. Chữ ký online: Tắt' in reopened['messages'][0]
+    token = reopened['inline_buttons']['0'][0][0]['callback_data'].split(':', 1)[1]
+    preview = send(14, '/quote_skip ' + token)
+    assert 'Chữ ký online: Tắt' in preview['messages'][0]
+    assert 'Bộ phận sales: Đội bán hàng' in preview['messages'][0]
+    confirmation = confirmations.latest_draft_confirmation(user_id=42, chat_id=77,
+        telegram_binding_id='fixture', draft_id=draft()['draft_id'])
+    payload = json.loads(confirmation['arguments_json'])['optional_fields']
+    assert payload['user_id'] == 5 and payload['team_id'] == 31 and payload['warehouse_id'] == 8
+    assert payload['require_signature'] is False and payload['require_payment'] is False
+    assert all(method == 'GET' for method, _ in calls)
 
 
 def test_tao_giup_minh_goes_through_quote_collector(tmp_path, monkeypatch):
@@ -22,6 +201,7 @@ def test_tao_giup_minh_goes_through_quote_collector(tmp_path, monkeypatch):
     monkeypatch.setattr(internal, 'turn_ledger', TurnLedger(tmp_path / 'turns.db'))
     monkeypatch.setattr(internal, 'get_settings', lambda: settings)
     monkeypatch.setattr(natural_pipeline, 'get_settings', lambda: settings)
+    monkeypatch.setattr('app.core.config.get_settings', lambda: settings)
     monkeypatch.setattr(natural_pipeline.NaturalPipeline, '_call_gemini_raw',
                         AsyncMock(side_effect=RuntimeError('model unavailable in test')))
     async def identity(telegram_user_id, chat_id):
@@ -85,6 +265,13 @@ def test_customer_retry_and_combined_facts_through_telegram_turn(tmp_path, monke
         }
         return {'items': [rows[params['kind']]], 'exact_match_unique': True}
     monkeypatch.setattr(quote_collector, 'request', lookup)
+    async def sale_defaults(ctx, method, path, params=None):
+        assert method == 'GET'
+        if path == 'quotations/salesperson':
+            return {'id': ctx.odoo_uid, 'name': 'Sale'}
+        assert path == 'quotations/optional-defaults'
+        return {'items': {}}
+    monkeypatch.setattr(workflow, 'request', sale_defaults)
     client = TestClient(create_application(settings=settings))
     def send(index, message, chat=77):
         response = client.post('/internal/v1/telegram/turn', headers={
@@ -126,7 +313,7 @@ def test_customer_retry_and_combined_facts_through_telegram_turn(tmp_path, monke
     assert edited['quotation_data']['validity_date'] == '2026-12-16'
     preview = send(7, '0', chat=88)
     assert 'Chờ xác nhận tạo báo giá' in str(preview)
-    assert 'optional_fields' not in store.get_session('https://odoo.invalid', 42, 88, 'fixture', database='fixture')['active_draft']['quotation_data']
+    assert store.get_session('https://odoo.invalid', 42, 88, 'fixture', database='fixture')['active_draft']['quotation_data']['optional_fields'] == {'user_id': 5}
     send(8, prompt, chat=99)
     price = send(9, 'bệnh viện', chat=99)
     assert 'Đã đủ thông tin bắt buộc' in str(price)

@@ -82,6 +82,11 @@ def quote_api(tmp_path, monkeypatch):
         return {"items": [rows[kind]], "exact_match_unique": True}
 
     monkeypatch.setattr(quote_collector, "request", lookup)
+    async def salesperson(ctx, method, path, params=None):
+        assert method == 'GET' and path == 'quotations/salesperson'
+        uid = (params or {}).get('selected_user_id', ctx.odoo_uid)
+        return {'id': uid, 'name': 'Test', 'source': 'creator'}
+    monkeypatch.setattr(workflow, 'request', salesperson)
     # A model response with zero-based line_index is rejected by QuoteTurn.
     monkeypatch.setattr(
         natural_pipeline.natural_pipeline, "_call_gemini_raw",
@@ -100,7 +105,8 @@ def quote_api(tmp_path, monkeypatch):
             headers={"Authorization": f"Bearer {settings.GATEWAY_TO_AGENT_SECRET}"},
         )
         assert response.status_code == 200, response.text
-        return response.json()["messages"][0]
+        send.last_response = response.json()
+        return send.last_response["messages"][0]
 
     def draft():
         return store.get_session("https://odoo.invalid", 100, 100, "test-binding", database="test")["active_draft"]
@@ -137,9 +143,24 @@ def test_fresh_quote_with_all_facts_in_same_telegram_turn(quote_api):
     assert saved['quotation_hints']['customer_query'] == CUSTOMER
 
 
+def test_optional_skip_button_reaches_confirmation_with_new_labels(quote_api):
+    send, draft, _ = quote_api
+    menu = send(ONE_SHOT, 601)
+    assert 'Chọn các mục muốn bổ sung hoặc bấm Bỏ qua để tiếp tục.' in menu
+    button = send.last_response['inline_buttons']['0'][0][0]
+    assert button['text'] == 'Bỏ qua' and button['callback_data'].startswith('qskip:')
+    preview = send('/quote_skip ' + button['callback_data'].split(':', 1)[1], 602)
+    assert 'Chờ xác nhận tạo báo giá' in preview
+    assert send.last_response['confirmation_labels']['0'] == ['Tạo báo giá này', 'Huỷ tạo báo giá']
+    assert send.last_response['confirmation_buttons']['0'].startswith('c_')
+    assert draft()['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 2}]
+    stale = send('/quote_skip ' + button['callback_data'].split(':', 1)[1], 603)
+    assert 'đã cũ' in stale
+
+
 def test_split_creation_and_facts_in_two_telegram_turns(quote_api):
     send, draft, _ = quote_api
-    assert 'Cần bổ sung' in send('tạo giúp mình một báo giá mới', 41)
+    assert 'CẦN BỔ SUNG:\n- TÊN KHÁCH HÀNG' in send('tạo giúp mình một báo giá mới', 41)
     response = send(ONE_SHOT.split('\n', 1)[1], 42)
     assert 'BÁN HÀNG' in response
     assert draft()['quotation_data']['validity_date'] == '2026-12-23'

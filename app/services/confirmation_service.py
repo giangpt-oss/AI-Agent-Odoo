@@ -12,10 +12,20 @@ logger = logging.getLogger(__name__)
 
 
 class ConfirmationPreview(str):
-    def __new__(cls, text: str, confirmation_id: str):
+    def __new__(cls, text: str, confirmation_id: str, button_labels: tuple[str, str] | None = None):
         preview = super().__new__(cls, text)
         preview.confirmation_id = confirmation_id
+        preview.button_labels = button_labels
         return preview
+
+
+class InlineButtonsMessage(str):
+    """A reply with buttons whose callback data is bound to server-side state."""
+
+    def __new__(cls, text: str, inline_keyboard: list[list[dict[str, str]]]):
+        message = super().__new__(cls, text)
+        message.inline_keyboard = inline_keyboard
+        return message
 
 
 class OptionButtonsMessage(str):
@@ -302,11 +312,13 @@ class ConfirmationService:
             f"_(Mã tham chiếu: {conf_id} · Hiệu lực trong vòng 5 phút)_"
         )
         if action == 'sales.quotation.create':
-            instruction = '\n\nChọn Xác nhận để tạo báo giá theo nội dung trên hoặc Từ chối để hủy yêu cầu. Bản xác nhận có hiệu lực 5 phút.'
+            instruction = ('\n\nKiểm tra thông tin trên, chọn Tạo báo giá này để tạo bản nháp trên Odoo '
+                           'hoặc Huỷ tạo báo giá để huỷ yêu cầu. Bản xác nhận có hiệu lực 5 phút.')
         from app.business.operations import PURCHASE_FLOW_ACTIONS, QUOTE_FLOW_ACTIONS, STOCK_FLOW_ACTIONS
         if action in QUOTE_FLOW_ACTIONS or action in PURCHASE_FLOW_ACTIONS or action in STOCK_FLOW_ACTIONS:
             instruction = '\n\nChọn Xác nhận để thực hiện bước trên hoặc Từ chối để hủy yêu cầu. Bản xác nhận có hiệu lực 5 phút.'
-        return conf_id, ConfirmationPreview(preview_text + instruction, conf_id)
+        labels = ('Tạo báo giá này', 'Huỷ tạo báo giá') if action == 'sales.quotation.create' else None
+        return conf_id, ConfirmationPreview(preview_text + instruction, conf_id, labels)
 
     @staticmethod
     def _human_label(

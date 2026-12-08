@@ -307,6 +307,44 @@ def latest_quote_confirmation(context, draft):
     return None
 
 
+async def resolve_quote_salesperson(context, draft):
+    """Freeze the Odoo sale user, not the Telegram or Gateway account ID."""
+    if type(context.odoo_uid) is not int or context.odoo_uid <= 0:
+        return None, 'Không xác định được tài khoản Odoo của người tạo báo giá. Hãy liên kết lại Odoo trước khi xác nhận.'
+    options = draft.get('quotation_data', {}).get('optional_fields') or {}
+    if not isinstance(options, dict):
+        return None, 'Nhân viên sales trong nháp không hợp lệ. Hãy chọn lại.'
+    source = draft.get('quotation_hints', {}).get('sale_user_source')
+    selected_present = 'user_id' in options and source != 'creator'
+    selected = options.get('user_id') if selected_present else None
+    if selected_present and (type(selected) is not int or selected <= 0):
+        return None, 'Nhân viên sales đã chọn không hợp lệ. Hãy chọn lại mục Nhân viên sales.'
+    params = {}
+    if selected is not None:
+        params['selected_user_id'] = selected
+    if draft['quotation_data'].get('company_id'):
+        params['company_id'] = draft['quotation_data']['company_id']
+    remote = await request(context, 'GET', 'quotations/salesperson', params)
+    expected = selected if selected is not None else context.odoo_uid
+    if remote.get('status') == 'error' or remote.get('id') != expected or not remote.get('name'):
+        detail = str(remote.get('message') or 'Không xác minh được nhân viên sales trong Odoo.')
+        if selected is not None:
+            return None, 'Nhân viên sales đã chọn không hợp lệ hoặc không có quyền; hãy chọn lại mục Nhân viên sales. ' + detail
+        return None, 'Không xác minh được tài khoản Odoo của người tạo để gán nhân viên sales. ' + detail
+    updated = copy.deepcopy(draft)
+    updated['quotation_data'].setdefault('optional_fields', {})['user_id'] = expected
+    hints = updated.setdefault('quotation_hints', {})
+    hints.setdefault('optional_labels', {})['user_id'] = remote['name']
+    hints['sale_user_source'] = 'selected' if selected is not None else 'creator'
+    if updated == draft:
+        return draft, None
+    from app.business.quote_collector import save
+    saved = save(context, updated, draft)
+    if not saved:
+        return None, 'Nháp vừa thay đổi. Hãy xem lại bản tổng hợp trước khi xác nhận.'
+    return saved, None
+
+
 def quote_confirmation(context, draft):
     from app.business.quote_collector import quote_details
 
@@ -371,6 +409,9 @@ async def resume_quote(context, draft, confirmation):
     from app.domain.intent_schema import IntentAnalysisResult, IntentType
     from app.services.unified_executor import unified_executor
 
+    draft, sale_error = await resolve_quote_salesperson(context, draft)
+    if sale_error:
+        return [sale_error]
     cid, _ = quote_confirmation(context, draft)
     return await unified_executor.execute(
         IntentAnalysisResult(intent_type=IntentType.ACTION_CONFIRM, confirmation_id=cid),
@@ -397,7 +438,10 @@ async def prepare(context, status_only=False) -> list[str]:
             text = latest['preview_text']
             if 'Chờ xác nhận' not in text:
                 text = 'Trạng thái: Chờ xác nhận tạo báo giá.\n' + text
-            return [ConfirmationPreview(text + '\nChọn Xác nhận để tạo báo giá hoặc Từ chối để hủy yêu cầu.', latest['confirmation_id'])]
+            instruction = ('\nKiểm tra thông tin trên, chọn Tạo báo giá này để tạo bản nháp trên Odoo '
+                           'hoặc Huỷ tạo báo giá để huỷ yêu cầu.')
+            return [ConfirmationPreview(text + instruction, latest['confirmation_id'],
+                                        ('Tạo báo giá này', 'Huỷ tạo báo giá'))]
         corrections = quote_corrections(draft, latest)
         if corrections and corrections['missing_fields']:
             return [missing_prompt(corrections)]
@@ -418,7 +462,25 @@ async def prepare(context, status_only=False) -> list[str]:
         return [await ask_pricelist(context, draft)]
     if not payload.get('partner_id') or not payload.get('pricelist_id') or not payload.get('validity_date') or not payload.get('payment_term_id') or draft.get('quotation_hints', {}).get('pricelist_lookup_pending') or not payload.get('lines') or any(not line.get('product_id') or not line.get('quantity') for line in payload['lines']):
         return [state_prompt(draft)]
-    from app.business.quote_optional import ensure as ensure_optional
+    from app.business.quote_optional import default_signature, ensure as ensure_optional, hydrate_defaults
+    draft, sale_error = await resolve_quote_salesperson(context, draft)
+    if sale_error:
+        return [sale_error]
+    options = draft['quotation_data'].get('optional_fields') or {}
+    signature = default_signature(draft)
+    if (draft.get('quotation_hints') or {}).get('optional_default_context') != signature:
+        params = {}
+        if draft['quotation_data'].get('company_id'):
+            params['company_id'] = draft['quotation_data']['company_id']
+        if options.get('user_id'):
+            params['selected_user_id'] = options['user_id']
+        for field in ('partner_id', 'pricelist_id', 'payment_term_id', 'fiscal_position_id'):
+            if draft['quotation_data'].get(field):
+                params[field] = draft['quotation_data'][field]
+        remote = await request(context, 'GET', 'quotations/optional-defaults', params)
+        draft, default_error = await hydrate_defaults(context, draft, remote)
+        if default_error:
+            return [default_error]
     optional_prompt = await ensure_optional(context, draft)
     if optional_prompt is not None:
         return [optional_prompt]
