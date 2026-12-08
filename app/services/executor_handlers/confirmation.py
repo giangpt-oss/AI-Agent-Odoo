@@ -232,7 +232,8 @@ class ConfirmationHandler:
                     return [result_message(result)]
                 if norm_action.startswith("workspace."):
                     from app.workspace.agent import format_result
-                    return format_result(norm_action.split(".")[1], gw_res)
+                    ws_method = arguments.get("method") if isinstance(arguments, dict) else None
+                    return format_result(norm_action.split(".")[1], gw_res, method=ws_method)
                 if action == "calendar.create":
                     summary = result.get("summary") or arguments.get("summary") or "Sự kiện lịch"
                     st = self._safe_time(result.get("start") or arguments.get("start_time"))
@@ -258,11 +259,7 @@ class ConfirmationHandler:
                         f"- Liên kết: {link}"
                     ]
                 elif action == "gmail.send":
-                    return [
-                        f"✅ **Đã gửi thư Gmail thành công:**\n"
-                        f"- Mã thư: `{result.get('id', 'N/A')}`\n"
-                        f"- Trạng thái: Đã gửi qua máy chủ thư của Google"
-                    ]
+                    return ["✅ **Đã gửi thư Gmail thành công!**"]
                 elif action in ["crm.create", "crm.leads.create"]:
                     lead_id = result.get("id") or result.get("lead", {}).get("id") or "N/A"
                     lead_name = result.get("name") or result.get("lead", {}).get("name") or arguments.get("name")

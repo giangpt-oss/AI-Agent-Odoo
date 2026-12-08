@@ -109,12 +109,20 @@ class PrepareWriteHandler:
         subj = saved.get("subject") or "Không tiêu đề"
         body = saved.get("content") or saved.get("body") or ""
 
-        return [
+        from app.services.confirmation_service import OptionButtonsMessage
+
+        draft_text = (
             f"📝 **Bản nháp email (v{ver}) đã được lưu:**\n"
             f"• Người nhận: `{rec}`\n"
             f"• Tiêu đề: {subj}\n"
             f"• Nội dung: {body}\n\n"
-            f"💡 Bạn có thể nhắn *'viết ngắn hơn'*, *'sửa tiêu đề thành...'* hoặc *'gửi bản vừa soạn'* để tạo bản xem trước xác nhận.{executing_warning}"
+            f"Chọn thao tác bên dưới hoặc nhắn yêu cầu chỉnh sửa (ví dụ: *'sửa tiêu đề thành...'*).{executing_warning}"
+        )
+        return [
+            OptionButtonsMessage(
+                draft_text,
+                ["Gửi bản vừa soạn", "Lưu vào nháp Gmail", "Chỉnh sửa", "Hủy bản nháp"],
+            )
         ]
 
     async def _handle_prepare_write(
@@ -171,13 +179,37 @@ class PrepareWriteHandler:
         if tool_name and tool_name.startswith("workspace."):
             from app.workspace.agent import format_result, preview_text, validate_tool
             try:
-                service_name, kind = validate_tool(tool_name, intent.parameters)
+                ws_params = dict(intent.parameters or {})
+                if tool_name == "workspace.gmail.write" and ws_params.get("method") in {"users.messages.batchDelete", "users.messages.batchModify"}:
+                    ws_body = dict(ws_params.get("body") or {})
+                    if not ws_body.get("ids"):
+                        session = self.conversation_history_store.get_session(
+                            tenant=context.tenant, user_id=context.user_id, chat_id=chat_id,
+                            binding_id=binding_id, database=context.database,
+                        )
+                        last_read = (session or {}).get("last_read") or {}
+                        last_msgs = []
+                        if isinstance(last_read, dict):
+                            if last_read.get("type") in {"workspace.gmail", "gmail"}:
+                                lr_data = last_read.get("data")
+                                if isinstance(lr_data, dict) and isinstance(lr_data.get("messages"), list):
+                                    last_msgs = lr_data["messages"]
+                                elif isinstance(lr_data, list):
+                                    last_msgs = lr_data
+                        extracted_ids = [
+                            str(m["id"]).strip() for m in last_msgs
+                            if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()
+                        ][:50]
+                        if extracted_ids:
+                            ws_body["ids"] = extracted_ids
+                            ws_params["body"] = ws_body
+                service_name, kind = validate_tool(tool_name, ws_params)
                 if kind != "write":
                     return ["⚠️ Đây là công cụ đọc, không phải thao tác ghi."]
-                display = preview_text(service_name, intent.parameters)
+                display = preview_text(service_name, ws_params)
                 if len(display) > 18000:
                     return ["⚠️ Nội dung quá lớn để xác nhận trong chat. Hãy chia thành thao tác nhỏ hơn."]
-                preview = await self.gateway_client.workspace_prepare(context.user_id, service_name, intent.parameters)
+                preview = await self.gateway_client.workspace_prepare(context.user_id, service_name, ws_params)
                 if preview.get("status") != "OK":
                     return format_result(service_name, preview)
                 _, text = self.confirmation_service.create_confirmation(

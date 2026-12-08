@@ -307,9 +307,9 @@ class ConfirmationService:
             conn.commit()
 
         instruction = (
-            f"\n\n⚠️ **Hành động cần bạn xác nhận:**\n"
-            f"Vui lòng bấm nút **Xác nhận** để thực hiện hoặc **Từ chối** để hủy yêu cầu.\n"
-            f"_(Mã tham chiếu: {conf_id} · Hiệu lực trong vòng 5 phút)_"
+            "\n\n⚠️ **Hành động cần bạn xác nhận:**\n"
+            "Vui lòng bấm nút **Xác nhận** để thực hiện hoặc **Từ chối** để hủy yêu cầu.\n"
+            "_(Hiệu lực trong vòng 5 phút)_"
         )
         if action == 'sales.quotation.create':
             instruction = ('\n\nKiểm tra thông tin trên, chọn Tạo báo giá này để tạo bản nháp trên Odoo '

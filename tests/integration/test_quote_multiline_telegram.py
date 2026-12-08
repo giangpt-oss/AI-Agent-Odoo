@@ -160,7 +160,7 @@ def test_optional_skip_button_reaches_confirmation_with_new_labels(quote_api):
 
 def test_split_creation_and_facts_in_two_telegram_turns(quote_api):
     send, draft, _ = quote_api
-    assert 'CẦN BỔ SUNG:\n- TÊN KHÁCH HÀNG' in send('tạo giúp mình một báo giá mới', 41)
+    assert 'Thông tin cần bổ sung:\n- Tên khách hàng: ' in send('tạo giúp mình một báo giá mới', 41)
     response = send(ONE_SHOT.split('\n', 1)[1], 42)
     assert 'BÁN HÀNG' in response
     assert draft()['quotation_data']['validity_date'] == '2026-12-23'

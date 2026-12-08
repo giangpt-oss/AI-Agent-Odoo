@@ -61,11 +61,9 @@ async def test_task_create_preview_and_confirm(temp_db_dir, mock_context):
         assert "Bản xem trước tạo công việc cá nhân" in msgs[0]
         assert '/confirm' not in msgs[0] and ('Xác nhận' in msgs[0] or 'đồng ý' in msgs[0])
 
-        # Trích xuất mã confirmation id
-        import re
-        m = re.search(r"\b(c_[a-f0-9]+)\b", msgs[0])
-        assert m is not None
-        conf_id = m.group(1)
+        # Trích xuất mã confirmation id từ ConfirmationPreview (không hiển thị mã trong nội dung chat)
+        conf_id = getattr(msgs[0], "confirmation_id", None)
+        assert conf_id and conf_id.startswith("c_")
 
         # 2. Gửi lệnh /confirm <id>
         confirm_msgs = await dispatcher.dispatch(
@@ -98,7 +96,7 @@ async def test_bare_agreement_rejected(mock_context):
             telegram_user_id=888,
             raw_text=phrase,
         )
-        assert 'mã tham chiếu' in msgs[0] and '/confirm' not in msgs[0]
+        assert 'Xác nhận' in msgs[0] and '/confirm' not in msgs[0]
 
 
 @pytest.mark.asyncio

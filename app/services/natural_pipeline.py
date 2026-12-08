@@ -665,7 +665,36 @@ class NaturalPipeline:
                     parameters={"confirmation_id": cid},
                 )
 
-        # 5. Fast-path: Bản thảo Email (Draft Send & Sửa bản nháp hiện hành)
+        # 5. Fast-path: Bản thảo Email (Draft Send, Lưu nháp Gmail, Hủy & Sửa bản nháp hiện hành)
+        if lower.rstrip(".!") in {"hủy bản nháp", "huỷ bản nháp", "hủy nháp email", "huỷ nháp email"}:
+            active_draft = session_context.get("active_draft") if session_context else None
+            if active_draft and active_draft.get("draft_type") == "email":
+                from app.services.conversation_history_store import conversation_history_store
+                conversation_history_store.clear_active_draft(
+                    context.tenant, context.user_id, context.chat_id,
+                    context.telegram_binding_id, database=context.database,
+                )
+                return IntentAnalysisResult(
+                    intent_type=IntentType.REPLY,
+                    reply_text="Đã hủy bản nháp email hiện tại.",
+                )
+
+        if any(p in lower for p in ["lưu vào nháp gmail", "lưu thành nháp gmail", "lưu bản nháp gmail", "lưu nháp lên gmail"]):
+            active_draft = session_context.get("active_draft") if session_context else None
+            if active_draft and active_draft.get("draft_type") == "email":
+                to_addr = active_draft.get("recipient") or active_draft.get("to") or ""
+                subj = active_draft.get("subject") or "Không tiêu đề"
+                body_content = active_draft.get("content") or active_draft.get("body") or ""
+                return IntentAnalysisResult(
+                    intent_type=IntentType.PREPARE_WRITE,
+                    tool_name="workspace.gmail.write",
+                    parameters={
+                        "method": "users.drafts.create",
+                        "parameters": {"userId": "me"},
+                        "mail": {"to": to_addr, "subject": subj, "text": body_content},
+                    },
+                )
+
         if any(p in lower for p in ["gửi bản vừa soạn", "gửi email vừa soạn", "gửi bản nháp", "gửi thư vừa soạn"]):
             active_draft = session_context.get("active_draft") if session_context else None
             if active_draft and active_draft.get("draft_type") == "email":
@@ -682,10 +711,19 @@ class NaturalPipeline:
                         "body": body_content,
                     },
                 )
-            else:
+            elif not re.search(r"\bgmail\b|\br-?\d{5,}\b|\b[0-9a-f]{12,}\b", lower):
                 return IntentAnalysisResult(
                     intent_type=IntentType.CLARIFY,
                     clarification_prompt="Không tìm thấy bản thảo email nào trong phiên hiện tại. Bạn có muốn soạn email mới không?",
+                )
+
+        if lower.rstrip(".!") in {"chỉnh sửa", "chỉnh sửa bản nháp", "sửa email"}:
+            active_draft = session_context.get("active_draft") if session_context else None
+            if active_draft and active_draft.get("draft_type") == "email":
+                return IntentAnalysisResult(
+                    intent_type=IntentType.CLARIFY,
+                    clarification_prompt="Bạn muốn chỉnh sửa phần nào của bản nháp email (người nhận, tiêu đề hay nội dung)? Hãy nhắn thông tin cần sửa nhé.",
+                    candidate_options=["Sửa người nhận", "Sửa tiêu đề", "Sửa nội dung"],
                 )
 
         if any(p in lower for p in ["viết ngắn hơn", "ngắn lại", "viết dài hơn", "sửa bản nháp", "sửa giọng"]):

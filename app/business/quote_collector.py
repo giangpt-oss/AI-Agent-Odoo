@@ -30,37 +30,47 @@ def state_prompt(draft):
                 '\nTrả lời Có hoặc Không.\n' + quote_details(draft))
     missing = []
     if not data.get('partner_id'):
-        missing.append('TÊN KHÁCH HÀNG')
+        missing.append('Tên khách hàng')
     if not data.get('pricelist_id'):
-        missing.append('BẢNG GIÁ')
+        missing.append('Bảng giá')
     if not data.get('validity_date'):
-        missing.append('NGÀY HẾT HẠN BÁO GIÁ')
+        missing.append('Ngày hết hạn báo giá')
     if not data.get('payment_term_id'):
-        missing.append('ĐIỀU KHOẢN THANH TOÁN')
+        missing.append('Điều khoản thanh toán')
     if not lines:
-        missing.extend(('TÊN SẢN PHẨM', 'SỐ LƯỢNG'))
+        missing.extend(('Tên sản phẩm', 'Số lượng'))
     for index, line in enumerate(lines, 1):
         if not line.get('product_id'):
-            missing.append(f'DÒNG SẢN PHẨM {index}: TÊN SẢN PHẨM')
+            missing.append(f'Dòng sản phẩm {index} - Tên sản phẩm')
         if not line.get('quantity'):
-            missing.append(f'DÒNG SẢN PHẨM {index}: SỐ LƯỢNG')
+            missing.append(f'Dòng sản phẩm {index} - Số lượng')
     if missing:
-        question = '\nBạn muốn dùng bảng giá nào trong Odoo?' if not data.get('pricelist_id') else ''
-        if not lines:
-            question += '\nBạn muốn báo giá sản phẩm nào và số lượng bao nhiêu?'
-        return 'CẦN BỔ SUNG:\n' + '\n'.join('- ' + field for field in missing) + question + '\n\n' + quote_details(draft)
+        filled = quote_details(draft, only_filled=True)
+        head = 'Thông tin cần bổ sung:\n' + '\n'.join(f'- {field}: ' for field in missing)
+        return f"{head}\n\n{filled}" if filled else head
     return quote_details(draft)
 
 
-def quote_details(draft):
+def quote_details(draft, *, only_filled=False):
     data = draft['quotation_data']
     hints = draft.get('quotation_hints', {})
-    details = ['Khách hàng: ' + str(hints.get('partner_label') or hints.get('customer_query') or data.get('partner_id') or 'chưa nhập')]
-    details.append('Bảng giá: ' + str(hints.get('pricelist_label') or 'chưa chọn'))
-    details.append('Điều khoản thanh toán: ' + str(hints.get('payment_term_label') or hints.get('payment_term_query') or 'chưa chọn'))
+    details = []
+    customer_val = hints.get('partner_label') or hints.get('customer_query') or data.get('partner_id')
+    if customer_val or not only_filled:
+        details.append('Khách hàng: ' + str(customer_val or 'chưa nhập'))
+    pricelist_val = hints.get('pricelist_label')
+    if pricelist_val or not only_filled:
+        details.append('Bảng giá: ' + str(pricelist_val or 'chưa chọn'))
+    payment_val = hints.get('payment_term_label') or hints.get('payment_term_query')
+    if payment_val or not only_filled:
+        details.append('Điều khoản thanh toán: ' + str(payment_val or 'chưa chọn'))
     for index, line in enumerate(data.get('lines', []), 1):
-        product = hints.get(f'product_label_{index}') or hints.get(f'product_query_{index}') or line.get('product_id') or 'chưa nhập'
-        quantity = line.get('quantity') or 'chưa nhập'
+        product = hints.get(f'product_label_{index}') or hints.get(f'product_query_{index}') or line.get('product_id')
+        quantity = line.get('quantity')
+        if only_filled and not product and not quantity:
+            continue
+        product = product or 'chưa nhập'
+        quantity = quantity or 'chưa nhập'
         price = 'giá niêm yết Odoo' if line.get('use_catalog_price') else line.get('price_unit', 'theo bảng giá Odoo')
         taxes = line.get('tax_ids')
         tax_label = 'theo Odoo' if taxes is None else ', '.join(map(str, taxes)) if taxes else 'không thuế'
@@ -486,8 +496,14 @@ async def _collect(params, context):
                       and not hints.get(f'product_query_{index}_needs_confirmation'))
     if hints.get('pricelist_query') and (not payload.get('pricelist_id') or hints.get('pricelist_lookup_pending')):
         references.append(('pricelists', hints['pricelist_query'], 1))
-    for kind, query, index in references:
-        data = await lookup_reference(context, kind, query, payload)
+    if len(references) > 1:
+        import asyncio
+        lookup_results = await asyncio.gather(
+            *(lookup_reference(context, kind, query, payload) for kind, query, _ in references)
+        )
+    else:
+        lookup_results = [await lookup_reference(context, kind, query, payload) for kind, query, _ in references]
+    for (kind, query, index), data in zip(references, lookup_results):
         if not isinstance(data.get('items'), list):
             return ['Đã lưu nháp. Tra cứu Odoo chưa hoàn tất: ' + str(data.get('message', 'hãy thử lại.'))]
         rows = data['items']

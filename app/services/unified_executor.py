@@ -153,6 +153,11 @@ class UnifiedExecutor(ReadHandler, PrepareWriteHandler, ConfirmationHandler):
             )
             if intent.candidate_options:
                 return [OptionButtonsMessage(clarify_text, intent.candidate_options)]
+            lower_clarify = clarify_text.lower()
+            if any(cue in lower_clarify for cue in (
+                "bạn có muốn", "có muốn", "đồng ý không", "tiếp tục không", "xác nhận không", "có chắc",
+            )):
+                return [OptionButtonsMessage(clarify_text, ["Có, tiếp tục", "Không, hủy bỏ"])]
             return [clarify_text]
 
         # 3. UNSUPPORTED Intent
