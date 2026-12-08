@@ -189,3 +189,90 @@ async def test_summarize_named_report_routes_directly_to_knowledge_query(monkeyp
     assert res.parameters == {"query": "Tóm tắt nội dung báo cáo PPNLKH"}
 
 
+@pytest.mark.asyncio
+async def test_drive_answer_formats_single_clean_source_name_without_links(monkeypatch):
+    from app.knowledge import drive as drive_mod
+    from app.knowledge.models import SearchResult
+
+    evidence = [
+        SearchResult(
+            chunk_id="c1",
+            source_id="f1",
+            title="Báo cáo PPNLKH.pdf",
+            content="Nội dung 1",
+            score=1.0,
+            source={"url": "https://drive.google.com/open?id=f1"},
+        ),
+        SearchResult(
+            chunk_id="c2",
+            source_id="f1",
+            title="Báo cáo PPNLKH.pdf",
+            content="Nội dung 2",
+            score=0.9,
+            source={"url": "https://drive.google.com/open?id=f1"},
+        ),
+    ]
+
+    async def fake_answer(prompt, ev):
+        return (
+            "- Mục 1 có giá trị A [Nguồn [1]: Báo cáo PPNLKH.pdf].\n"
+            "- Mục 2 có giá trị B [Nguồn [2]: Báo cáo PPNLKH.pdf].",
+            ev,
+        )
+
+    monkeypatch.setattr(drive_mod.rag_service, "answer_from_evidence", fake_answer)
+    msgs = await drive_mod._answer_from_evidence("Tóm tắt báo cáo", evidence)
+    assert len(msgs) == 1
+    assert "[Nguồn" not in msgs[0]
+    assert "https://drive.google.com" not in msgs[0]
+    assert msgs[0].endswith("\n\nNguồn: Báo cáo PPNLKH.pdf")
+
+
+@pytest.mark.asyncio
+async def test_odoo_partner_not_found_falls_back_to_drive_rag(monkeypatch):
+    from app.services.executor_handlers.read import ReadHandler
+
+    class _DummyRead(ReadHandler):
+        def __init__(self):
+            self.registry = SimpleNamespace(
+                get_tool=lambda name: SimpleNamespace(required_permission=None),
+            )
+            self.gateway_client = SimpleNamespace(
+                query_odoo=AsyncMock(return_value={"status": "OK", "items": [], "total_count": 0}),
+            )
+            self.conversation_history_store = SimpleNamespace(set_last_read_data=lambda *a, **k: None)
+
+        def _handle_odoo_query_error(self, res, label):
+            return None
+
+        def _format_odoo_partners(self, items, query, total_count=0, count_only=False):
+            return "Không tìm thấy khách hàng trên Odoo."
+
+    async def fake_answer_from_drive(question, context):
+        assert "Lê Giáp" in question
+        return ["Địa chỉ khách hàng Lê Giáp: 123 Nguyễn Trãi, Hà Nội.\n\nNguồn: [HM] Contact Templates"]
+
+    import app.knowledge.drive as drive_mod
+
+    monkeypatch.setattr(drive_mod, "answer_from_drive", fake_answer_from_drive)
+    dummy = _DummyRead()
+    intent = np_mod.IntentAnalysisResult(
+        intent_type=np_mod.IntentType.READ,
+        tool_name="odoo.partners.search",
+        parameters={"query": "Lê Giáp"},
+    )
+    msgs = await dummy._handle_read(
+        intent,
+        _ctx(),
+        5861356771,
+        {},
+        10.0,
+        history=[{"role": "user", "content": "cho tôi biết thông tin địa chỉ của khách hàng Lê Giáp"}],
+    )
+    assert len(msgs) == 1
+    assert "[HM] Contact Templates" in msgs[0]
+    assert "123 Nguyễn Trãi" in msgs[0]
+
+
+
+

@@ -357,5 +357,14 @@ async def _answer_from_evidence(question, evidence):
     if answer == "INSUFFICIENT_EVIDENCE":
         return ["Các tài liệu Drive tìm được chưa đủ bằng chứng để trả lời câu hỏi này."]
     citations = dict.fromkeys(int(number) for number in re.findall(r"\[Nguồn\s*\[(\d+)\]", answer, re.IGNORECASE))
-    links = [f"[{index}] {results[index - 1].title} – {results[index - 1].source['url']}" for index in citations]
-    return [answer + "\n\nTệp nguồn trên Google Drive\n" + "\n".join(links)]
+    clean_answer = re.sub(r"\s*\[Nguồn\s*\[\d+\][^\]]*\]", "", answer, flags=re.IGNORECASE)
+    clean_answer = re.sub(r"[ \t]+([.,;:!?])", r"\1", clean_answer)
+    clean_answer = re.sub(r"\n{3,}", "\n\n", clean_answer).strip()
+    source_names = list(dict.fromkeys(results[index - 1].title for index in citations if 1 <= index <= len(results)))
+    if len(source_names) == 1:
+        footer = f"\n\nNguồn: {source_names[0]}"
+    elif source_names:
+        footer = "\n\nNguồn:\n" + "\n".join(f"• {name}" for name in source_names)
+    else:
+        footer = ""
+    return [clean_answer + footer]
