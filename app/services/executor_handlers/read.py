@@ -392,6 +392,29 @@ class ReadHandler:
                 return err
             items = res.get("items", [])
             total_count = res.get("total_count", len(items))
+            if query and not count_only and not items:
+                try:
+                    from app.knowledge.drive import answer_from_drive
+
+                    user_q = next(
+                        (
+                            str(t.get("content") or "").strip()
+                            for t in reversed((history or [])[-3:])
+                            if t.get("role") == "user" and str(t.get("content") or "").strip()
+                        ),
+                        "",
+                    ) or f"Thông tin khách hàng {query}"
+                    rag_msgs = await answer_from_drive(user_q, context)
+                    if rag_msgs and (
+                        "\n\nNguồn:" in rag_msgs[0]
+                        or "Tệp nguồn trên Google Drive" in rag_msgs[0]
+                        or "[Nguồn [" in rag_msgs[0]
+                    ):
+                        return [
+                            f"Không tìm thấy khách hàng \"{query}\" trên Odoo, nhưng tìm thấy trong tài liệu Google Drive:\n\n{rag_msgs[0]}"
+                        ]
+                except Exception as exc:
+                    logger.warning("Drive RAG fallback after empty Odoo partner search failed: %s", type(exc).__name__)
             self.conversation_history_store.set_last_read_data(
                 context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.partners", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
             self.conversation_history_store.set_last_read_data(
@@ -470,7 +493,11 @@ class ReadHandler:
                         "",
                     ) or f"Thông tin và giá của sản phẩm {query}"
                     rag_msgs = await answer_from_drive(user_q, context)
-                    if rag_msgs and ("Tệp nguồn trên Google Drive" in rag_msgs[0] or "[Nguồn [" in rag_msgs[0]):
+                    if rag_msgs and (
+                        "\n\nNguồn:" in rag_msgs[0]
+                        or "Tệp nguồn trên Google Drive" in rag_msgs[0]
+                        or "[Nguồn [" in rag_msgs[0]
+                    ):
                         return [
                             f"Không tìm thấy sản phẩm \"{query}\" trên Odoo, nhưng tìm thấy trong tài liệu Google Drive:\n\n{rag_msgs[0]}"
                         ]
@@ -884,9 +911,14 @@ class ReadHandler:
             name = it.get("name") or "Chưa đặt tên"
             email = f" - ✉️ {it.get('email')}" if it.get("email") else ""
             phone = f" - 📞 {it.get('phone')}" if it.get("phone") else ""
-            city = f" - 📍 {it.get('city')}" if it.get("city") else ""
+            addr_parts: list[str] = []
+            for raw_part in (it.get("street"), it.get("street2"), it.get("city"), it.get("state_id"), it.get("country_id")):
+                val = raw_part[1] if isinstance(raw_part, (list, tuple)) and len(raw_part) > 1 else raw_part
+                if isinstance(val, str) and val.strip() and val.strip() not in addr_parts:
+                    addr_parts.append(val.strip())
+            address = f" - 📍 {', '.join(addr_parts)}" if addr_parts else ""
             kind = "🏢 Công ty" if it.get("is_company") else "👤 Cá nhân"
-            lines.append(f"• `{it.get('id')}`: **{name}** ({kind}){email}{phone}{city}")
+            lines.append(f"• `{it.get('id')}`: **{name}** ({kind}){email}{phone}{address}")
         return "\n".join(lines)
 
     def _format_odoo_stock_list(self, items: list[dict[str, Any]], query: str = "", total_count: int | None = None) -> list[str]:

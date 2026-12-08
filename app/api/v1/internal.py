@@ -339,11 +339,12 @@ async def handle_telegram_turn(
     turn_start_time = time.time()
     cache_scope = None
     knowledge_turn = False
+    quotation_turn = False
     turn_budget = 30.0
     turn_deadline = turn_start_time + 30.0
 
     async def _run_entire_turn() -> list[str]:
-        nonlocal cache_scope, knowledge_turn
+        nonlocal cache_scope, knowledge_turn, quotation_turn
         nonlocal turn_budget, turn_deadline
         payload_hash = hashlib.sha256(req.text.encode("utf-8")).hexdigest()
 
@@ -479,12 +480,14 @@ async def handle_telegram_turn(
             active = session_ctx.get('active_draft') or {}
             if (interpret_quotation_flow(req.text) or looks_like_quote_chatter(req.text, active)
                     or (active.get('draft_type') == 'business' and active.get('business_action') in QUOTE_FLOW_ACTIONS | CHATTER_ACTIONS)):
+                quotation_turn = True
                 turn_budget = 60.0
                 turn_deadline = turn_start_time + turn_budget
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
         if (req.text.startswith(('/quote_edit ', '/quote_approve ', '/quote_grant ', '/quote_feedback '))
                 or (session_ctx.get('pending_clarification') or {}).get('kind') in
                 ('saved_quote_edit', 'quote_approval_feedback')):
+            quotation_turn = True
             turn_budget = 110.0
             turn_deadline = turn_start_time + turn_budget
             turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
@@ -593,6 +596,7 @@ async def handle_telegram_turn(
                 turn_deadline = turn_start_time + turn_budget
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
             elif (intent_res.tool_name or "").startswith("sales.quotation."):
+                quotation_turn = True
                 turn_budget = 90.0
                 turn_deadline = turn_start_time + turn_budget
                 session_ctx['_turn_deadline'] = turn_deadline
@@ -671,7 +675,7 @@ async def handle_telegram_turn(
         messages = [format_error_message(ErrorCode.TURN_TIMEOUT)]
         if knowledge_turn:
             messages = ["Tra cứu Google Drive chưa hoàn tất trong thời gian cho phép. Hãy thử hỏi cụ thể hơn hoặc gửi link tệp."]
-        elif turn_budget > 30:
+        elif quotation_turn:
             messages = ['Chưa nhận được kết quả đầy đủ của bước xử lý báo giá. Hãy hỏi trạng thái theo số báo giá; không gửi lại thao tác để tránh thực hiện trùng.']
     except Exception as e:
         logger.error("Error in turn execution: %s", e, exc_info=True)
