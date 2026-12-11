@@ -1047,6 +1047,28 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                 if local_facts.get('line_updates'):
                     from app.business.quote_schema import QuoteLineFacts
                     local_lines = [QuoteLineFacts.model_validate(item) for item in local_facts['line_updates']]
+                    numbered_customer = re.fullmatch(r'(\d+)\s+(.+)', local_facts.get('customer_query') or '')
+                    if numbered_customer:
+                        customer_tail = quote_plain(numbered_customer[2]).strip()
+                        customer_tails = {customer_tail,
+                            re.sub(r'^(?:va)\s+', '', customer_tail).strip()}
+
+                        def from_customer(line):
+                            return (line.product_query and line.quantity == int(numbered_customer[1])
+                                    and quote_plain(line.product_query).strip() in customer_tails)
+
+                        if from_customer(turn):
+                            turn.product_query = None
+                            turn.quantity = None
+                        if turn.line_updates:
+                            valid_lines = [line for line in turn.line_updates if not from_customer(line)]
+                            if len(valid_lines) != len(turn.line_updates):
+                                for index, line in enumerate(valid_lines, 1):
+                                    line.line_index = index
+                                turn.line_updates = valid_lines or None
+                        if (turn.customer_query and turn.customer_query != local_facts['customer_query']
+                                and customer_tail.endswith(quote_plain(turn.customer_query).strip())):
+                            turn.customer_query = local_facts['customer_query']
                     if not turn.line_updates and not turn.product_query:
                         turn.line_updates = local_lines
                         turn.quantity = None

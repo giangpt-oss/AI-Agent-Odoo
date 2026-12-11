@@ -78,6 +78,62 @@ def test_quotation_requires_pricelist_before_confirmation():
     assert 'bảng giá' in collector.state_prompt(draft).lower()
 
 
+@pytest.mark.asyncio
+async def test_quote_429_keeps_draft_and_show_retries_only_reads(quote_runtime, monkeypatch):
+    context, _, _ = quote_runtime
+    calls = []
+
+    async def rate_limited(_context, method, path, payload=None):
+        calls.append((method, path))
+        return {'status': 'error', 'http_status': 429, 'message': 'raw Odoo URL and secret'}
+
+    monkeypatch.setattr(collector, 'request', rate_limited)
+    facts = {'action': 'start', 'customer_query': 'Khách giả', 'pricelist_query': 'Giá thử',
+             'payment_term_query': 'Thanh toán ngay', 'validity_date': '2027-01-03',
+             'product_query': 'Sản phẩm giả', 'quantity': 3.0}
+    result = await collector.collect(facts, context)
+    assert 'Odoo đang giới hạn truy vấn' in result[0]
+    assert 'raw Odoo' not in result[0]
+    draft = workflow.session(context)['active_draft']
+    assert draft['quotation_hints']['customer_query'] == 'Khách giả'
+    assert draft['quotation_data']['validity_date'] == '2027-01-03'
+    assert draft['quotation_data']['lines'][0]['quantity'] == 3.0
+    assert calls == [('GET', 'quotations/lookup')]
+    result = await collector.collect({'action': 'show'}, context)
+    assert 'Odoo đang giới hạn truy vấn' in result[0]
+    assert calls == [('GET', 'quotations/lookup')] * 2
+
+
+def test_existing_numeric_customer_draft_recovers_only_false_product_line():
+    from copy import deepcopy
+    original = '87 và PK Hoàn Mỹ\nThương mại\n07/01/2027\nThanh toán ngay\nBao tay\nSố lượng 3'
+    draft = {'draft_type': 'quotation', 'quotation_data': {'partner_id': 131494, 'payment_term_id': 1,
+             'validity_date': '2027-01-07', 'lines': [{'quantity': 87.0}, {'quantity': 3.0}]},
+             'quotation_hints': {'customer_query': '87 và PK Hoàn Mỹ',
+             'partner_label': '87 và PK Hoàn Mỹ', 'product_query_1': 'và PK Hoàn Mỹ',
+             'product_query_2': 'Bao tay', 'payment_term_query': 'Thanh toán ngay',
+             'pricelist_query': 'Thương mại'}}
+    unrelated = deepcopy(draft)
+    collector.recover_pending_multiline_facts(unrelated, [{'role': 'user', 'content': 'Một tin khác'}])
+    assert unrelated == draft
+    collector.recover_pending_multiline_facts(draft, [{'role': 'user', 'content': original}])
+    assert draft['quotation_data']['lines'] == [{'quantity': 3.0}]
+    assert draft['quotation_data']['partner_id'] == 131494
+    assert draft['quotation_data']['payment_term_id'] == 1
+    assert draft['quotation_data']['validity_date'] == '2027-01-07'
+    assert draft['quotation_hints']['customer_query'] == '87 và PK Hoàn Mỹ'
+    assert draft['quotation_hints']['product_query_1'] == 'Bao tay'
+    assert 'product_query_2' not in draft['quotation_hints']
+
+
+def test_customer_reply_keeps_leading_digits_but_product_quantity_still_parses():
+    from app.business.quote_fallback import bare_customer_name, extract
+    assert bare_customer_name('87 và PK Hoàn Mỹ', 'customer') == '87 và PK Hoàn Mỹ'
+    draft = {'draft_type': 'quotation', 'quotation_data': {'lines': []}, 'quotation_hints': {}}
+    facts = extract('2 Bao tay', draft)
+    assert facts['line_updates'] == [{'line_index': 1, 'product_query': 'Bao tay', 'quantity': 2}]
+
+
 def test_pricelist_selection_is_saved_as_a_named_reference():
     draft = {'quotation_data': {'lines': []}, 'quotation_hints': {}}
     collector.save_reference(draft, 'pricelists', 1, {'id': 7, 'display_name': 'Giá thương mại'})
@@ -1082,6 +1138,44 @@ async def test_optional_menu_shows_frozen_odoo_defaults_and_explicit_false(quote
     args = json.loads(saved['arguments_json'])
     assert args['optional_fields']['team_id'] == 31
     assert args['optional_fields']['require_payment'] is False
+
+
+@pytest.mark.asyncio
+async def test_existing_draft_refreshes_computed_defaults_without_losing_explicit_choice(quote_runtime, monkeypatch):
+    context, _, confirmations = quote_runtime
+    context.odoo_uid = 29
+    _complete_optional_fixture(context)
+    previous = workflow.session(context)['active_draft']
+    stale = json.loads(json.dumps(previous))
+    stale['quotation_data']['optional_fields'] = {'user_id': 29, 'team_id': 31,
+                                                  'require_payment': False}
+    stale['quotation_hints']['optional_auto_fields'] = {'team_id': 31}
+    stale['quotation_hints']['optional_labels'] = {'team_id': 'Old team'}
+    stale['quotation_hints']['optional_default_context'] = [
+        None, 11, 29, 33, 19, None, [[22, 2]]]
+    collector.save(context, stale, previous)
+    calls = []
+
+    async def rpc(ctx, method, path, params=None):
+        calls.append(path)
+        if path == 'quotations/salesperson':
+            return {'id': 29, 'name': 'Sale'}
+        if path == 'quotations/optional-defaults':
+            return {'items': {'team_id': {'value': 52, 'label': 'Verified team'},
+                              'warehouse_id': {'value': 8, 'label': 'Verified warehouse'},
+                              'require_payment': {'value': True, 'label': True}}}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(workflow, 'request', rpc)
+    menu = (await workflow.prepare(context))[0]
+    assert calls.count('quotations/optional-defaults') == 1
+    assert '2. Bộ phận sales: Verified team' in menu
+    assert '8. Kho hàng: Verified warehouse' in menu
+    assert '4. Thanh toán online: Tắt' in menu
+    preview = (await quote_optional.handle('Bỏ qua', context, workflow.session(context)))[0]
+    saved = confirmations.get_confirmation(preview.confirmation_id)
+    payload = json.loads(saved['arguments_json'])['optional_fields']
+    assert (payload['team_id'], payload['warehouse_id'], payload['require_payment']) == (52, 8, False)
 
 
 @pytest.mark.asyncio
