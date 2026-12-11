@@ -80,12 +80,14 @@ def bare_customer_name(text, pending=None):
     """Accept a literal answer to the customer question or a clear proper name."""
     value = text.strip(' \t\r\n,;.!?')
     normalized = plain(value)
-    if not value or len(value) > 200 or re.search(r'\d|\bbao gia\b', normalized):
+    if not value or len(value) > 200 or re.search(r'\bbao gia\b', normalized):
         return None
     if normalized in {'mac dinh', 'benh vien', 'thuong mai', 'co', 'khong'}:
         return None
     if pending == 'customer':
         return value
+    if re.search(r'\d', normalized):
+        return None
     words = value.split()
     if len(words) >= 3 and len([word for word in words if word[:1].isupper()]) >= 2:
         return value
@@ -143,7 +145,22 @@ def _multiline_facts(clauses, draft, facts):
     free_rows = []
     product_rows = []
     waiting_product = None
-    for row in clauses:
+    # A standalone quantity line already identifies its preceding product row.
+    # A different unlabelled row beginning with digits may be a customer name;
+    # never split that number into a product quantity just because it is first.
+    paired_products = {index - 1 for index, row in enumerate(clauses) if index > 0
+                       and re.fullmatch(r'(?:so luong|sl)\s*:?\s*\d+', plain(row).strip())}
+    numeric_customer_rows = [index for index, row in enumerate(clauses)
+                             if paired_products and index not in paired_products
+                             and re.match(r'^\d+\s+\S', row)
+                             and not re.match(r'^\d+\s*[.)-]\s+', row)
+                             and not re.fullmatch(r'\d+\s+ngay', plain(row).strip())
+                             and not re.fullmatch(r'\d{1,2}[/-]\d{1,2}[/-]\d{4}', row.strip())]
+    customer_row = numeric_customer_rows[0] if len(numeric_customer_rows) == 1 else None
+    for index, row in enumerate(clauses):
+        if index == customer_row:
+            free_rows.append(row.strip())
+            continue
         norm = plain(row).strip()
         if requests_fresh_quote(row) and not re.search(r'\b(?:cho|khach|san pham)\b', norm):
             continue  # A standalone creation request is not a customer name.

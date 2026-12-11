@@ -47,7 +47,8 @@ def state_prompt(draft):
     if missing:
         filled = quote_details(draft, only_filled=True)
         head = 'Thông tin cần bổ sung:\n' + '\n'.join(f'- {field}: ' for field in missing)
-        return f"{head}\n\n{filled}" if filled else head
+        guidance = '\n\nBạn muốn báo giá sản phẩm nào và số lượng bao nhiêu?' if not lines else ''
+        return f"{head}{guidance}\n\n{filled}" if filled else head + guidance
     return quote_details(draft)
 
 
@@ -178,6 +179,28 @@ def recover_pending_multiline_facts(draft, history):
             continue
         if expiry and saved_expiry and expiry != saved_expiry:
             continue
+        # Repair an older draft where a numeric customer name was also parsed
+        # as a product quantity. Require the original turn and every remaining
+        # product row to agree before removing the unverified extra line.
+        numbered_customer = re.fullmatch(r'(\d+)\s+(.+)', customer or '')
+        source_lines = facts.get('line_updates') or []
+        existing_lines = payload.get('lines') or []
+        if (numbered_customer and customer == saved_customer and customer in text.splitlines()
+                and source_lines and len(existing_lines) == len(source_lines) + 1
+                and not existing_lines[0].get('product_id')
+                and existing_lines[0].get('quantity') == int(numbered_customer[1])
+                and plain(hints.get('product_query_1') or '') == plain(numbered_customer[2])
+                and all(plain(hints.get(f'product_query_{index + 1}') or '') == plain(line['product_query'])
+                        and existing_lines[index].get('quantity') == line.get('quantity')
+                        for index, line in enumerate(source_lines, 1))):
+            existing_lines.pop(0)
+            hints.pop('product_query_1', None)
+            for key in list(hints):
+                match = re.fullmatch(r'(product_query_|product_label_)(\d+)(.*)', key)
+                if match and int(match[2]) > 1:
+                    hints[f'{match[1]}{int(match[2]) - 1}{match[3]}'] = hints.pop(key)
+            if (hints.get('selection') or {}).get('kind') == 'products':
+                hints.pop('selection', None)
         if not payload.get('validity_date') and expiry:
             payload['validity_date'] = expiry
         if not hints.get('customer_query') and customer and not payload.get('partner_id'):
@@ -358,6 +381,14 @@ async def _collect(params, context):
                 or not data.get('lines')
                 or any(not row.get('product_id') or not row.get('quantity') for row in data['lines'])
                 or previous.get('quotation_hints', {}).get('pricelist_lookup_pending')):
+            hints = previous.get('quotation_hints', {})
+            pending_lookup = (not data.get('partner_id') and hints.get('customer_query')) or (
+                not data.get('pricelist_id') and hints.get('pricelist_query')) or (
+                not data.get('payment_term_id') and hints.get('payment_term_query')) or any(
+                not row.get('product_id') and hints.get(f'product_query_{index}')
+                for index, row in enumerate(data.get('lines', []), 1))
+            if pending_lookup and not hints.get('selection'):
+                return await _collect({'action': 'update'}, context)
             return [state_prompt(previous)]
         reopened = copy.deepcopy(previous)
         reopened.setdefault('quotation_hints', {})['optional'] = {
@@ -496,15 +527,18 @@ async def _collect(params, context):
                       and not hints.get(f'product_query_{index}_needs_confirmation'))
     if hints.get('pricelist_query') and (not payload.get('pricelist_id') or hints.get('pricelist_lookup_pending')):
         references.append(('pricelists', hints['pricelist_query'], 1))
-    if len(references) > 1:
-        import asyncio
-        lookup_results = await asyncio.gather(
-            *(lookup_reference(context, kind, query, payload) for kind, query, _ in references)
-        )
-    else:
-        lookup_results = [await lookup_reference(context, kind, query, payload) for kind, query, _ in references]
+    # Each Gateway lookup validates the same Odoo user. Space the reads so one
+    # Telegram update cannot burst several account checks into Odoo at once.
+    lookup_results = []
+    for kind, query, _ in references:
+        data = await lookup_reference(context, kind, query, payload)
+        lookup_results.append(data)
+        if not isinstance(data.get('items'), list):
+            break
     for (kind, query, index), data in zip(references, lookup_results):
         if not isinstance(data.get('items'), list):
+            if data.get('http_status') == 429:
+                return ['Đã giữ nguyên nháp; chưa tạo báo giá. Odoo đang giới hạn truy vấn. Vui lòng chờ rồi nhắn "xem báo giá" để tra cứu tiếp.']
             return ['Đã lưu nháp. Tra cứu Odoo chưa hoàn tất: ' + str(data.get('message', 'hãy thử lại.'))]
         rows = data['items']
         if not rows:
