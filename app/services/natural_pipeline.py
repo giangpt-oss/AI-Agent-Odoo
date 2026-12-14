@@ -1063,6 +1063,14 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
             exact_customer = explicit_customer_name(text) or ((local_facts or {}).get('customer_query') if uploaded_payload else None)
             if exact_customer:
                 turn.customer_query = exact_customer
+            elif (local_facts and local_facts.get('customer_query')
+                  and any(row.strip() == local_facts['customer_query'] for row in text.splitlines())
+                  and (not turn.customer_query or quote_plain(local_facts['customer_query'])
+                       in quote_plain(turn.customer_query))):
+                # The local parser identified a complete customer row. A model
+                # may append the next standalone field (for example a price
+                # list) to that row. Keep the row boundary from the user text.
+                turn.customer_query = local_facts['customer_query']
             elif turn.customer_query and quote_plain(turn.customer_query) not in grounding_text:
                 if turn.customer_query.casefold() == str(active.get('quotation_hints', {}).get('customer_query') or '').casefold():
                     turn.customer_query = None

@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import secrets
 import tempfile
 import time
@@ -48,6 +49,7 @@ class TelegramTurnRequest(BaseModel):
     telegram_binding_id: Optional[str] = None
     received_at: Optional[str] = None
     reply_to_text: Optional[str] = None
+    reply_to_message_id: Optional[int] = None
     uploaded_files: List[UploadedFilePayload] = Field(default_factory=list)
 
 
@@ -543,10 +545,18 @@ async def handle_telegram_turn(
                 turn_budget = 60.0
                 turn_deadline = turn_start_time + turn_budget
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
-        if (req.text.startswith(('/quote_edit ', '/quote_approve ', '/quote_grant ', '/quote_feedback '))
-                or (session_ctx.get('pending_clarification') or {}).get('kind') in
-                ('saved_quote_edit', 'quote_approval_feedback')):
+        is_quote_interaction = (
+            req.text.startswith(('/quote_edit ', '/quote_approve ', '/quote_grant ', '/quote_feedback ', '/quote_reject '))
+            or (session_ctx.get('pending_clarification') or {}).get('kind') in
+            ('saved_quote_edit', 'saved_quote_select', 'quote_role_select',
+             'quote_feedback_select', 'quote_approval_feedback')
+        )
+        if is_quote_interaction:
             quotation_turn = True
+        if (is_quote_interaction
+                or (get_settings().ENABLE_QUOTATIONS
+                    and re.search(r'\b(?:chỉnh|đổi|sửa|góp ý|giảm|tăng)\b',
+                                  req.text, re.I))):
             turn_budget = 110.0
             turn_deadline = turn_start_time + turn_budget
             turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
@@ -604,11 +614,14 @@ async def handle_telegram_turn(
                 session_ctx["history"] = []
             session_ctx['_turn_deadline'] = turn_deadline
             session_ctx['_user_text'] = clean_text
+            session_ctx['_request_id'] = req.request_id
             if getattr(get_settings(), 'ENABLE_REACT_LOOP', False) and turn_budget < 45.0:
                 turn_budget = 45.0
                 turn_deadline = turn_start_time + turn_budget
                 session_ctx['_turn_deadline'] = turn_deadline
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
+            if req.reply_to_message_id is not None:
+                session_ctx['reply_to_message_id'] = req.reply_to_message_id
             if req.reply_to_text and req.reply_to_text.strip():
                 session_ctx["reply_to_text"] = req.reply_to_text.strip()[:600]
             if req.uploaded_files:

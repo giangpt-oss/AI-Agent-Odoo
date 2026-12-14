@@ -115,6 +115,180 @@ async def test_sale_single_line_quantity_change_uses_selected_quote(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(('message', 'fields'), [
+    ('Chỉnh đơn giá lên 1000000', {'price_unit': 1000000.0}),
+    ('Chỉnh giá bán lên 1000000', {'price_unit': 1000000.0}),
+    ('Chỉnh số lượng lên 4', {'quantity': 4.0}),
+    ('Chỉnh đơn giá lên 1000000 và số lượng lên 4',
+     {'price_unit': 1000000.0, 'quantity': 4.0}),
+])
+async def test_sale_line_edit_sends_only_named_fields(monkeypatch, message, fields):
+    token = 'p' * 24
+    context = SimpleNamespace(tenant='tenant-a', user_id=1, chat_id=7,
+        telegram_binding_id='sale-binding', database='db')
+    store = Store()
+    store.pending = {'kind': 'saved_quote_edit', 'name': 'S00179', 'token': token,
+        'order_id': 178, 'version': 'v2', 'lines': [
+            {'id': 178, 'product_id': [1355, 'Bao cuốn lưng'],
+             'product_uom_qty': 4.0, 'price_unit': 0.0}]}
+    calls = []
+
+    async def gateway(_context, method, path, payload):
+        calls.append((method, path, payload))
+        return {'status': 'sent'}
+
+    monkeypatch.setattr(saved, 'request', gateway)
+    llm = AsyncMock(side_effect=AssertionError('The field is explicit'))
+    result = await saved.handle(message, context,
+        {'pending_clarification': store.pending}, store,
+        SimpleNamespace(_call_gemini_raw=llm))
+    assert 'PDF mới' in result[0]
+    assert calls == [('POST', 'quotations/pdf-edit',
+                      {'token': token, 'line_id': 178, **fields})]
+    llm.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_edits_use_current_pdf_and_refresh_context_after_each_edit(monkeypatch):
+    context = SimpleNamespace(tenant='tenant-a', user_id=1, chat_id=7,
+        telegram_binding_id='sale-binding', database='db')
+    store = Store()
+    calls = []
+    tokens = iter(['a' * 24, 'b' * 24])
+
+    async def gateway(_context, method, path, payload=None):
+        calls.append((method, path, payload))
+        if path == 'quotations/pdf-context':
+            return {'status': 'OK', 'token': next(tokens), 'name': 'S00179',
+                'order_id': 178, 'version': 'v1', 'company_id': 2,
+                'lines': [{'id': 178, 'product_id': [1355, 'Bao cuốn lưng'],
+                           'product_uom_qty': 4.0, 'price_unit': 0.0}]}
+        if path == 'quotations/approval-context':
+            return {'status': 'not_found'}
+        assert path == 'quotations/pdf-edit'
+        return {'status': 'sent'}
+
+    monkeypatch.setattr(saved, 'request', gateway)
+    first = await saved.handle('Chỉnh số lượng lên 4', context,
+        {'pending_clarification': None}, store, None)
+    second = await saved.handle('Chỉnh đơn giá lên 1000000', context,
+        {'pending_clarification': None}, store, None)
+    assert all('PDF mới' in reply[0] for reply in (first, second))
+    assert calls == [
+        ('GET', 'quotations/pdf-context', {}),
+        ('GET', 'quotations/approval-context', {}),
+        ('POST', 'quotations/pdf-edit', {'token': 'a' * 24, 'line_id': 178, 'quantity': 4.0}),
+        ('GET', 'quotations/pdf-context', {}),
+        ('GET', 'quotations/approval-context', {}),
+        ('POST', 'quotations/pdf-edit', {'token': 'b' * 24, 'line_id': 178, 'price_unit': 1000000.0}),
+    ]
+    assert store.pending is None
+
+
+@pytest.mark.asyncio
+async def test_direct_edit_requires_unambiguous_quote_and_line(monkeypatch):
+    context = SimpleNamespace(tenant='tenant-a', user_id=1, chat_id=7,
+        telegram_binding_id='sale-binding', database='db')
+    store = Store()
+    calls = []
+    answer = {'status': 'ambiguous', 'message': 'Bạn muốn sửa báo giá nào?'}
+
+    async def gateway(_context, method, path, payload=None):
+        calls.append((path, payload))
+        if path == 'quotations/approval-context':
+            return {'status': 'not_found'}
+        return answer
+
+    monkeypatch.setattr(saved, 'request', gateway)
+    reply = await saved.handle('Chỉnh số lượng lên 4', context,
+        {'pending_clarification': None}, store, None)
+    assert 'báo giá nào' in reply[0]
+    assert calls == [('quotations/pdf-context', {}),
+                     ('quotations/approval-context', {})]
+    answer = {'status': 'OK', 'token': 'a' * 24, 'name': 'S00179',
+        'order_id': 178, 'version': 'v1', 'company_id': 2,
+        'lines': [{'id': 178, 'product_id': [1, 'Bao tay'], 'product_uom_qty': 2.0},
+                  {'id': 179, 'product_id': [2, 'Ghế nhựa'], 'product_uom_qty': 1.0}]}
+    reply = await saved.handle('Chỉnh số lượng lên 4 cho S00179', context,
+        {'pending_clarification': None}, store, None)
+    assert 'dòng sản phẩm nào' in reply[0]
+    assert ('quotations/pdf-context', {'name': 'S00179'}) in calls
+    assert not any(path == 'quotations/pdf-edit' for path, _ in calls)
+    assert store.pending['name'] == 'S00179'
+    answer = {'status': 'sent'}
+    selected = await saved.handle('Ghế nhựa', context,
+        {'pending_clarification': store.pending}, store, None)
+    assert 'PDF mới' in selected[0]
+    assert calls[-1] == ('quotations/pdf-edit',
+                         {'token': 'a' * 24, 'line_id': 179, 'quantity': 4.0})
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_direct_edit_accepts_quote_code_without_retyping_change(monkeypatch):
+    context = SimpleNamespace(tenant='tenant-a', user_id=1, chat_id=7,
+        telegram_binding_id='sale-binding', database='db')
+    store = Store()
+    calls = []
+    async def gateway(_context, method, path, payload=None):
+        calls.append((path, payload))
+        if path == 'quotations/approval-context':
+            return {'status': 'not_found'}
+        if path == 'quotations/pdf-context' and not payload:
+            return {'status': 'ambiguous', 'message': 'Bạn muốn sửa báo giá nào?'}
+        if path == 'quotations/pdf-context':
+            return {'status': 'OK', 'token': 'a' * 24, 'name': 'S00179',
+                'order_id': 178, 'version': 'v1', 'company_id': 2,
+                'lines': [{'id': 178, 'product_id': [1355, 'Bao cuốn lưng'],
+                           'product_uom_qty': 4.0, 'price_unit': 0.0}]}
+        return {'status': 'sent'}
+    monkeypatch.setattr(saved, 'request', gateway)
+    first = await saved.handle('Chỉnh đơn giá lên 1000000', context,
+        {'pending_clarification': None}, store, None)
+    assert 'báo giá nào' in first[0]
+    assert store.pending['kind'] == 'saved_quote_select'
+    second = await saved.handle('S00179', context,
+        {'pending_clarification': store.pending}, store, None)
+    assert 'PDF mới' in second[0]
+    assert calls == [('quotations/pdf-context', {}),
+        ('quotations/approval-context', {}),
+        ('quotations/pdf-context', {'name': 'S00179'}),
+        ('quotations/pdf-edit', {'token': 'a' * 24, 'line_id': 178,
+                                 'price_unit': 1000000.0})]
+
+
+@pytest.mark.asyncio
+async def test_multiple_lines_or_unnamed_field_never_write(monkeypatch):
+    token = 'm' * 24
+    context = SimpleNamespace(tenant='tenant-a', user_id=1, chat_id=7,
+        telegram_binding_id='sale-binding', database='db')
+    store = Store()
+    store.pending = {'kind': 'saved_quote_edit', 'name': 'S00179', 'token': token,
+        'lines': [{'id': 178, 'product_id': [1355, 'Bao cuốn lưng'], 'product_uom_qty': 4.0},
+                  {'id': 179, 'product_id': [55, 'Ghế nhựa'], 'product_uom_qty': 2.0}]}
+    calls = []
+
+    async def gateway(_context, method, path, payload):
+        calls.append(payload)
+        return {'status': 'sent'}
+
+    monkeypatch.setattr(saved, 'request', gateway)
+    llm = AsyncMock(side_effect=AssertionError('No guess allowed'))
+    pipeline = SimpleNamespace(_call_gemini_raw=llm)
+    unclear_line = await saved.handle('Chỉnh đơn giá lên 1000000', context,
+        {'pending_clarification': store.pending}, store, pipeline)
+    assert 'dòng sản phẩm nào' in unclear_line[0]
+    unclear_field = await saved.handle('Chỉnh lên 1000000', context,
+        {'pending_clarification': store.pending}, store, pipeline)
+    assert 'số lượng hay đơn giá' in unclear_field[0]
+    assert calls == []
+    result = await saved.handle('Chỉnh đơn giá Ghế nhựa lên 1000000', context,
+        {'pending_clarification': store.pending}, store, pipeline)
+    assert 'PDF mới' in result[0]
+    assert calls == [{'token': token, 'line_id': 179, 'price_unit': 1000000.0}]
+    llm.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_multiple_lines_need_target_and_feedback_is_verbatim(monkeypatch):
     token = 'b' * 24
     context = SimpleNamespace(tenant='fixture', user_id=2, chat_id=8,
@@ -197,24 +371,75 @@ async def test_feedback_button_binds_verbatim_comment_before_business_router(mon
     reply = await saved.handle(comment, context, {'pending_clarification': store.pending}, store, None)
     assert reply == ['Đã chuyển góp ý.']
     assert calls[-1] == ('POST', 'quotations/approval-decision', {'token': token, 'feedback': comment})
-    assert store.pending is None
+    assert store.pending['kind'] == 'quote_feedback_thread' and store.pending['name'] == 'S00131'
 
 
 @pytest.mark.asyncio
-async def test_lost_feedback_state_guides_approver_back_to_pdf(monkeypatch):
+async def test_approver_can_send_feedback_without_button_or_pending_state(monkeypatch):
     context = SimpleNamespace(tenant='tenant-a', user_id=2, chat_id=8,
         telegram_binding_id='approver-binding', database='db')
     calls = []
 
     async def gateway(_context, method, path, payload=None):
         calls.append((method, path))
-        return {'has_approver_pdf': True}
+        if path == 'quotations/pdf-context':
+            return {'status': 'not_found'}
+        if path == 'quotations/approval-context':
+            return {'status': 'OK', 'token': 'a' * 24, 'name': 'S00131'}
+        return {'status': 'recorded', 'message': 'Đã chuyển góp ý.'}
 
     monkeypatch.setattr(saved, 'request', gateway)
     reply = await saved.handle('Chỉnh số lượng lên 3', context,
         {'pending_clarification': None}, Store(), None)
-    assert 'bấm Yêu cầu chỉnh sửa' in reply[0]
-    assert calls == [('GET', 'quotations/approval-feedback-context')]
+    assert reply == ['Đã chuyển góp ý.']
+    assert calls == [('GET', 'quotations/pdf-context'),
+                     ('GET', 'quotations/approval-context'),
+                     ('POST', 'quotations/approval-decision')]
+
+
+@pytest.mark.asyncio
+async def test_two_roles_require_choice_before_any_feedback_or_edit(monkeypatch):
+    context = SimpleNamespace(tenant='tenant-a', user_id=2, chat_id=8,
+        telegram_binding_id='both-roles', database='db')
+    store = Store()
+    calls = []
+    async def gateway(_context, method, path, payload=None):
+        calls.append((path, payload))
+        if path == 'quotations/pdf-context':
+            return {'status': 'OK', 'token': 'a' * 24, 'name': 'S00179',
+                'order_id': 178, 'version': 'v1', 'lines': [
+                    {'id': 178, 'product_id': [1, 'Bao tay'], 'product_uom_qty': 2}]}
+        if path == 'quotations/approval-context':
+            return {'status': 'OK', 'token': 'b' * 24, 'name': 'S00179'}
+        return {'status': 'recorded', 'message': 'Đã ghi và chuyển góp ý.'}
+    monkeypatch.setattr(saved, 'request', gateway)
+    first = await saved.handle('Chỉnh số lượng lên 4', context,
+        {'pending_clarification': None}, store, None)
+    assert 'cả vai' in first[0]
+    assert not any(path in ('quotations/approval-decision', 'quotations/pdf-edit')
+                   for path, _ in calls)
+    second = await saved.handle('góp ý', context,
+        {'pending_clarification': store.pending}, store, None)
+    assert second == ['Đã ghi và chuyển góp ý.']
+    assert calls[-1] == ('quotations/approval-decision',
+                         {'token': 'b' * 24, 'feedback': 'Chỉnh số lượng lên 4'})
+    assert not any(path == 'quotations/pdf-edit' for path, _ in calls)
+
+
+@pytest.mark.asyncio
+async def test_reject_button_calls_studio_decision_without_feedback(monkeypatch):
+    token = 'c' * 24
+    context = SimpleNamespace(tenant='tenant-a', user_id=2, chat_id=8,
+        telegram_binding_id='approver-binding', database='db')
+    calls = []
+    async def gateway(_context, method, path, payload):
+        calls.append((method, path, payload))
+        return {'status': 'rejected', 'message': 'Đã từ chối lượt duyệt trên Odoo.'}
+    monkeypatch.setattr(saved, 'request', gateway)
+    answer = await saved.handle('/quote_reject ' + token, context, {}, Store(), None)
+    assert answer == ['Đã từ chối lượt duyệt trên Odoo.']
+    assert calls == [('POST', 'quotations/approval-decision',
+                      {'token': token, 'reject': True})]
 
 
 @pytest.mark.asyncio
@@ -241,7 +466,7 @@ async def test_feedback_delivery_failure_keeps_same_bound_token_for_retry(monkey
     assert first == ['Chưa gửi được Telegram.'] and store.pending['token'] == token
     second = await saved.handle('Chỉnh số lượng lên 3', context,
         {'pending_clarification': store.pending}, store, None)
-    assert second == ['Đã chuyển góp ý.'] and store.pending is None
+    assert second == ['Đã chuyển góp ý.'] and store.pending['kind'] == 'quote_feedback_thread'
     assert calls == [('POST', 'quotations/approval-decision',
                       {'token': token, 'feedback': 'Chỉnh số lượng lên 3'})] * 2
 
