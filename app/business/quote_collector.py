@@ -235,11 +235,21 @@ async def lookup_reference(context, kind, query, payload):
     params = {'kind': kind, 'query': query, **({'company_id': payload['company_id']} if payload.get('company_id') else {})}
     data = await request(context, 'GET', 'quotations/lookup', params)
     if kind == 'pricelists' and data.get('items') == []:
-        simplified = re.sub(r'^giá\s+cho\s+', '', query.strip(), flags=re.I)
+        simplified = re.sub(r'^(?:bảng\s+)?giá(?:\s+(?:cho|áp\s+dụng))?\s+', '', query.strip(), flags=re.I)
         simplified = re.sub(r'\s*\([A-Z]{3}\)\s*$', '', simplified, flags=re.I).strip()
         if simplified and simplified.casefold() != query.strip().casefold():
             data = await request(context, 'GET', 'quotations/lookup', dict(params, query=simplified))
             # Gateway's exact/unique flags refer to an actual visible Odoo record.
+        if data.get('items') == []:
+            alt_alias = None
+            if re.search(r'\bkhách\s+hàng\b', simplified, flags=re.I):
+                alt_alias = re.sub(r'\bkhách\s+hàng\b', 'KH', simplified, flags=re.I).strip()
+            elif re.search(r'\bkh\b', simplified, flags=re.I):
+                alt_alias = re.sub(r'\bkh\b', 'khách hàng', simplified, flags=re.I).strip()
+            if alt_alias and alt_alias.casefold() != simplified.casefold():
+                alt_data = await request(context, 'GET', 'quotations/lookup', dict(params, query=alt_alias))
+                if alt_data.get('items'):
+                    data = alt_data
     elif kind == 'payment_terms' and data.get('items') == []:
         from app.business.quote_fallback import plain
         q_norm = plain(query).strip()

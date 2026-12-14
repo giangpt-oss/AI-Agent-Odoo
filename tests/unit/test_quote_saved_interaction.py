@@ -387,3 +387,21 @@ async def test_optional_edit_on_selected_pdf_a_preserves_false_and_no_approval(m
         'optional_fields': {'require_signature': False}}) in observed
     assert not any(path == 'quotations/pdf-edit' and payload['token'] == token_b for path, payload in observed)
     assert not any('approval' in path for path, _ in observed)
+
+
+@pytest.mark.asyncio
+async def test_quote_grant_timeout_returns_inline_retry_button(monkeypatch):
+    from app.services.confirmation_service import InlineButtonsMessage
+
+    context = SimpleNamespace(tenant='fixture', user_id=2, chat_id=8,
+        telegram_binding_id='b-boss', database='db')
+    token = 'a1b2c3d4' * 3
+    monkeypatch.setattr(saved, 'request', AsyncMock(return_value={
+        'status': 'in_progress',
+        'message': 'Chưa xác minh được quyết định duyệt trên Odoo.',
+        'retry_button': {'text': 'Kiểm tra & hoàn tất duyệt', 'callback_data': f'qgrant:{token}'},
+    }))
+    reply = await saved.handle(f'/quote_grant {token}', context, {}, Store(), None)
+    assert len(reply) == 1
+    assert isinstance(reply[0], InlineButtonsMessage)
+    assert reply[0].inline_keyboard == [[{'text': 'Kiểm tra & hoàn tất duyệt', 'callback_data': f'qgrant:{token}'}]]

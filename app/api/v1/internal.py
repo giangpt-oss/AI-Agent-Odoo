@@ -1,9 +1,12 @@
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import secrets
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, List, Optional
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -30,6 +33,12 @@ router = APIRouter(prefix="/internal/v1", tags=["Internal Integration"])
 local_task_provider = LocalTaskProvider()
 
 
+class UploadedFilePayload(BaseModel):
+    filename: str
+    mime_type: Optional[str] = None
+    content_base64: str
+
+
 class TelegramTurnRequest(BaseModel):
     request_id: str
     gateway_user_id: int
@@ -39,6 +48,47 @@ class TelegramTurnRequest(BaseModel):
     telegram_binding_id: Optional[str] = None
     received_at: Optional[str] = None
     reply_to_text: Optional[str] = None
+    uploaded_files: List[UploadedFilePayload] = Field(default_factory=list)
+
+
+_MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024
+
+
+def _parse_uploaded_telegram_files(files: List[UploadedFilePayload]) -> list[dict[str, str]]:
+    from app.services.document_parser import document_parser
+
+    parsed_docs: list[dict[str, str]] = []
+    with tempfile.TemporaryDirectory(prefix="tg_upload_") as tmp_dir:
+        for idx, item in enumerate(files[:3]):
+            safe_name = Path(item.filename or f"file_{idx}").name or f"file_{idx}"
+            try:
+                raw = base64.b64decode(item.content_base64, validate=True)
+            except Exception:
+                parsed_docs.append({
+                    "filename": safe_name,
+                    "file_type": "unknown",
+                    "summary": f"Không giải mã được dữ liệu tệp {safe_name}.",
+                    "text_content": "(Lỗi trích xuất: dữ liệu tệp không hợp lệ)",
+                })
+                continue
+            if not raw or len(raw) > _MAX_UPLOAD_FILE_BYTES:
+                parsed_docs.append({
+                    "filename": safe_name,
+                    "file_type": "unknown",
+                    "summary": f"Tệp {safe_name} vượt quá 10 MB hoặc rỗng.",
+                    "text_content": "(Lỗi trích xuất: kích thước tệp vượt giới hạn)",
+                })
+                continue
+            target_path = Path(tmp_dir) / safe_name
+            target_path.write_bytes(raw)
+            res = document_parser.parse_file(str(target_path), safe_name)
+            parsed_docs.append({
+                "filename": safe_name,
+                "file_type": str(res.get("file_type") or "unknown"),
+                "summary": str(res.get("summary") or ""),
+                "text_content": str(res.get("text_content") or "")[:12000],
+            })
+    return parsed_docs
 
 
 class AttachmentDescriptor(BaseModel):
@@ -346,7 +396,16 @@ async def handle_telegram_turn(
     async def _run_entire_turn() -> list[str]:
         nonlocal cache_scope, knowledge_turn, quotation_turn
         nonlocal turn_budget, turn_deadline
-        payload_hash = hashlib.sha256(req.text.encode("utf-8")).hexdigest()
+        if req.uploaded_files:
+            file_hashes = [
+                f"{f.filename}:{hashlib.sha256(f.content_base64.encode('ascii', 'ignore')).hexdigest()}"
+                for f in req.uploaded_files
+            ]
+            payload_hash = hashlib.sha256(
+                json.dumps({"text": req.text, "files": file_hashes}, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+        else:
+            payload_hash = hashlib.sha256(req.text.encode("utf-8")).hexdigest()
 
         # 1. Luôn xác thực danh tính từ Gateway TRƯỚC KHI đọc cache hoặc nhận claim turn (giới hạn 5s)
         try:
@@ -552,7 +611,27 @@ async def handle_telegram_turn(
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
             if req.reply_to_text and req.reply_to_text.strip():
                 session_ctx["reply_to_text"] = req.reply_to_text.strip()[:600]
-            if get_settings().ENABLE_QUOTATIONS:
+            if req.uploaded_files:
+                parsed_docs = await asyncio.to_thread(_parse_uploaded_telegram_files, req.uploaded_files)
+                conversation_history_store.set_last_read_data(
+                    context.tenant,
+                    context.user_id,
+                    req.chat_id,
+                    context.telegram_binding_id,
+                    "telegram_uploaded_file",
+                    parsed_docs,
+                    database=context.database,
+                    google_account_id=context.google_account_id,
+                    owner_key=context.owner_key,
+                )
+                session_ctx.setdefault("last_read", {})["telegram_uploaded_file"] = parsed_docs
+                session_ctx["_has_uploaded_files"] = True
+                if turn_budget < 60.0:
+                    turn_budget = 60.0
+                    turn_deadline = turn_start_time + turn_budget
+                    session_ctx['_turn_deadline'] = turn_deadline
+                    turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
+            if get_settings().ENABLE_QUOTATIONS and not req.uploaded_files:
                 from app.business.quote_saved_interaction import handle as handle_saved_quote
                 quote_messages = await handle_saved_quote(clean_text, context, session_ctx,
                     conversation_history_store, natural_pipeline)

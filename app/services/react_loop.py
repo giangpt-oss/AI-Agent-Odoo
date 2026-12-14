@@ -30,6 +30,7 @@ _SKIP_REACT_TOOLS = frozenset({
     "connections.status",
     "briefing.today",
     "knowledge.query",
+    "telegram.file.read",
     "knowledge.documents.list",
     "knowledge.documents.status",
     "workspace.catalog",

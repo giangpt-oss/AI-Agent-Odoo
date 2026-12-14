@@ -68,7 +68,12 @@ async def handle(text, context, session, store, pipeline):
         return [f"Bạn đang nhập góp ý cho báo giá {waiting['name']}. Gửi góp ý hoặc nhắn 'hủy' trước khi dùng nút khác."]
     if grant:
         decided = await request(context, 'POST', 'quotations/approval-decision', {'token': grant[1]})
-        return [decided.get('message') or 'Chưa ghi nhận được quyết định duyệt.']
+        msg = decided.get('message') or 'Chưa ghi nhận được quyết định duyệt.'
+        retry_btn = decided.get('retry_button')
+        if isinstance(retry_btn, dict) and retry_btn.get('text') and retry_btn.get('callback_data'):
+            from app.services.confirmation_service import InlineButtonsMessage
+            return [InlineButtonsMessage(text=msg, inline_keyboard=[[retry_btn]])]
+        return [msg]
     if feedback:
         waiting = session.get('pending_clarification') or {}
         if waiting.get('kind') == 'quote_approval_feedback' and waiting.get('token') != feedback[1]:

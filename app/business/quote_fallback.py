@@ -296,7 +296,7 @@ def extract(text, draft=None, session=None, today=None, strict=False):
             continue
         if labelled_customer and re.search(r'\b(?:ten khach hang|khach hang|khach)\s*:', normalized):
             continue
-        customer = re.search(r'\b(?:bao gia\s+cho|khach hang|khach)\s+(.+)', normalized)
+        customer = re.search(r'\b(?:bao gia\s+cho|khach hang|khach)(?:\s+(?:la|sang|thanh))?\s+(.+)', normalized)
         if not customer:
             customer = re.search(r'^cho\s+(.+?)\s+' + ACTION + r'\s+bao gia\b', normalized)
         if customer:

@@ -503,6 +503,22 @@ def build_default_tool_registry() -> ToolRegistry:
     )
     registry.register(
         ToolDefinition(
+            name="telegram.file.read",
+            category="knowledge",
+            action_type="read",
+            required_permission=None,
+            description="Đọc, tóm tắt và trả lời câu hỏi dựa trên tệp tài liệu người dùng vừa gửi trực tiếp qua Telegram",
+            parameter_schema={
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "description": "Câu hỏi hoặc yêu cầu đọc/tóm tắt tệp vừa gửi"},
+                },
+            },
+        )
+    )
+    registry.register(
+        ToolDefinition(
             name="knowledge.documents.list",
             category="knowledge",
             action_type="read",

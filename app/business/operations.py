@@ -118,7 +118,7 @@ def register(registry, tool_type):
     available_actions = [action for action in ACTIONS if allowed_action(settings, action)]
     common = {'type': 'object', 'additionalProperties': False}
     definitions = [
-        ('business.quotation_chatter', 'read', 'Chuẩn bị gửi tin, ghi chú, hoạt động hoặc cuộc họp gắn với báo giá.', {
+        ('business.quotation_chatter', 'read', 'Chuẩn bị gửi tin, ghi chú (hỗ trợ @mention hoặc options.mention_queries để tag đồng nghiệp trên Odoo), hoạt động hoặc cuộc họp gắn với báo giá.', {
             'quotation_name': {'type': 'string'}, 'action': {'enum': ['message', 'note', 'activity', 'meeting']},
             'options': {'type': 'object'}, 'company_id': {'type': 'integer'}}),
         ('business.quotation_flow', 'read', 'Xin duyệt/duyệt/từ chối/gửi báo giá theo số Odoo. Chỉ chuẩn bị bản xem trước, mọi thực thi phải xác nhận riêng. Không gọi để tạo báo giá mới.', {
@@ -1192,7 +1192,7 @@ def preview_text(preview, *, business_action: str | None = None):
                 lines.append(f"{label}: {before} → {after}")
     elif changes:
         lines.append('Thay đổi: ' + json.dumps(changes, ensure_ascii=False, default=str))
-    for key, label in {'affected_variant_ids': 'Biến thể cùng bị ảnh hưởng', 'lines': 'Sản phẩm & số lượng', 'recipients': 'Người nhận', 'subject': 'Tiêu đề', 'body': 'Nội dung', 'attachments': 'File đính kèm', 'activity_type': 'Loại hoạt động', 'summary': 'Tóm tắt', 'date_deadline': 'Ngày đến hạn', 'start': 'Bắt đầu', 'stop': 'Kết thúc', 'assignee': 'Phân công cho', 'attendees': 'Người tham dự', 'execution_lines': 'Số lượng thực hiện', 'backorder': 'Phần còn lại', 'return_lines': 'Dòng trả hàng', 'destination': 'Vị trí đích', 'before_quantity': 'Tồn trước', 'counted_quantity': 'Số kiểm kê', 'difference': 'Chênh lệch', 'conversion': 'Chuyển đổi CRM', 'lost_reason': 'Lý do thua', 'feedback': 'Kết quả hoạt động', 'notice': 'Lưu ý'}.items():
+    for key, label in {'affected_variant_ids': 'Biến thể cùng bị ảnh hưởng', 'lines': 'Sản phẩm & số lượng', 'recipients': 'Người nhận', 'mentions': 'Tag người liên quan', 'subject': 'Tiêu đề', 'body': 'Nội dung', 'attachments': 'File đính kèm', 'activity_type': 'Loại hoạt động', 'summary': 'Tóm tắt', 'date_deadline': 'Ngày đến hạn', 'start': 'Bắt đầu', 'stop': 'Kết thúc', 'assignee': 'Phân công cho', 'attendees': 'Người tham dự', 'execution_lines': 'Số lượng thực hiện', 'backorder': 'Phần còn lại', 'return_lines': 'Dòng trả hàng', 'destination': 'Vị trí đích', 'before_quantity': 'Tồn trước', 'counted_quantity': 'Số kiểm kê', 'difference': 'Chênh lệch', 'conversion': 'Chuyển đổi CRM', 'lost_reason': 'Lý do thua', 'feedback': 'Kết quả hoạt động', 'notice': 'Lưu ý'}.items():
         if key in preview and preview[key] is not None:
             value = preview[key]
             if key == 'lines' and isinstance(value, list) and all(isinstance(item, dict) for item in value):
@@ -1229,6 +1229,8 @@ def preview_text(preview, *, business_action: str | None = None):
                     for item in value
                 )
                 lines.append(f"{label}: {formatted_rec}")
+            elif key == 'mentions' and isinstance(value, list):
+                lines.append(f"{label}: " + ", ".join(f"@{item}" for item in value))
             elif key in ('execution_lines', 'return_lines') and isinstance(value, list) and all(isinstance(item, dict) for item in value):
                 lines.append(label + ':')
                 for idx, item in enumerate(value, 1):

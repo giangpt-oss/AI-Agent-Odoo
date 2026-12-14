@@ -1731,3 +1731,25 @@ async def test_pricelist_catalog_question_uses_odoo_rows_and_numbered_choice(quo
     draft = workflow.session(context)['active_draft']
     assert draft['quotation_data']['pricelist_id'] == 3
     assert draft['quotation_hints']['pricelist_label'] == 'KH bệnh viện (VND)'
+
+
+@pytest.mark.asyncio
+async def test_pricelist_search_strips_bang_gia_prefix_and_khach_hang_alias(quote_runtime, monkeypatch):
+    context, _, _ = quote_runtime
+    queries = []
+
+    async def lookup(_context, _method, _path, params):
+        queries.append(params['query'])
+        if params['query'] == 'KH thương mại':
+            return {'items': [{'id': 2, 'display_name': 'Giá cho KH thương mại (VND)'}], 'unique_query_match': True}
+        return {'items': []}
+
+    monkeypatch.setattr(collector, 'request', lookup)
+    result = await collector.lookup_reference(context, 'pricelists', 'Bảng giá KH thương mại', {})
+    assert queries == ['Bảng giá KH thương mại', 'KH thương mại']
+    assert result['items'][0]['id'] == 2
+
+    queries.clear()
+    alias_result = await collector.lookup_reference(context, 'pricelists', 'Bảng giá cho khách hàng thương mại', {})
+    assert queries == ['Bảng giá cho khách hàng thương mại', 'khách hàng thương mại', 'KH thương mại']
+    assert alias_result['items'][0]['id'] == 2

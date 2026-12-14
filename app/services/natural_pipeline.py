@@ -73,6 +73,16 @@ def _recover_drive_query_from_history(clean_text: str, lower: str, recent_histor
     return None
 
 
+def _is_uploaded_file_reference(lower: str) -> bool:
+    if "drive.google.com" in lower or "docs.google.com" in lower or re.search(r"\bdrive\b", lower):
+        return False
+    return bool(re.search(
+        r"\b(?:file|tệp|tep|tài liệu|tai lieu|mẫu|mau)\s+(?:này|nay|vừa gửi|vua gui|trên|tren|đính kèm|dinh kem)\b"
+        r"|\b(?:trong|của|từ|theo)\s+(?:file|tệp|tep)\b",
+        lower,
+    ))
+
+
 class NaturalPipeline:
     """Pipeline phân tích ý định và định tuyến hội thoại thống nhất.
     
@@ -108,6 +118,50 @@ class NaturalPipeline:
                 intent_type=IntentType.READ,
                 tool_name="business.purchase_approval_button",
                 parameters={"action": btn_map[m_po_btn[1].lower()], "token": m_po_btn[2]},
+            )
+        has_uploaded_files = bool((session_context or {}).get("_has_uploaded_files"))
+        last_read_map = (session_context or {}).get("last_read") or {}
+        uploaded_docs = last_read_map.get("telegram_uploaded_file") if isinstance(last_read_map.get("telegram_uploaded_file"), list) else []
+        refers_uploaded_file = bool(uploaded_docs) and (has_uploaded_files or _is_uploaded_file_reference(lower))
+        if refers_uploaded_file and not clean_text.startswith("/"):
+            from app.business.quote_local import requests_new_quote
+
+            is_quote_req = (
+                getattr(get_settings(), "ENABLE_QUOTATIONS", False)
+                and (
+                    requests_new_quote(clean_text)
+                    or bool(re.search(r"\b(?:tạo|lập|lên|soạn|tao|lap|len|soan)\b.*\b(?:báo giá|bao gia)\b", lower))
+                )
+            )
+            if is_quote_req:
+                quote_ctx = dict(session_context or {})
+                quote_ctx.pop("pending_clarification", None)
+                # Ensure template quote requests start fresh when creating a similar quotation from a file.
+                quote_ctx["active_draft"] = {}
+                quote_ctx["_use_uploaded_file"] = True
+                return await self._dispatch_quote_turn(clean_text, context, quote_ctx)
+
+            has_action_intent = bool(re.search(
+                r"\b(?:đơn mua|don mua|rfq|nhập kho|nhap kho|xuất kho|xuat kho|chuyển kho|chuyen kho|"
+                r"gửi email|gui email|gửi mail|gui mail|soạn email|soan email|soạn mail|soan mail|lên lịch|len lich|tạo lịch|tao lich|nhắc tôi|nhac toi)\b",
+                lower,
+            ))
+            if has_action_intent:
+                action_ctx = dict(session_context or {})
+                if has_uploaded_files:
+                    action_ctx.pop("active_draft", None)
+                    action_ctx.pop("pending_clarification", None)
+                action_ctx["_use_uploaded_file"] = True
+                if getattr(get_settings(), "ENABLE_TWO_STAGE_ROUTER", False):
+                    routed = await self._route_two_stage(clean_text, context, action_ctx)
+                    if routed is not None:
+                        return routed
+                return await self._dispatch_with_llm(clean_text, context, action_ctx)
+
+            return IntentAnalysisResult(
+                intent_type=IntentType.READ,
+                tool_name="telegram.file.read",
+                parameters={"query": clean_text},
             )
         if getattr(get_settings(), 'ENABLE_BUSINESS_ACTIONS', False) and not clean_text.startswith('/'):
             from app.business.operations import (
@@ -846,7 +900,7 @@ class NaturalPipeline:
         except (KeyError, ValueError):
             now = datetime.now(ZoneInfo('Asia/Bangkok')).isoformat()
         prompt = '''Trích xuất yêu cầu thao tác trên lịch sử báo giá thành JSON theo schema.
-Gửi tin nhắn qua email dùng action=message, options.body là nội dung người dùng cung cấp và options.recipient là địa chỉ email, hoặc "customer" khi người dùng chỉ rõ khách hàng của báo giá. Ghi chú nội bộ dùng action=note và body. Lên lịch Việc cần làm, Email, Gọi, Tài liệu dùng action=activity và activity_type lần lượt todo, email, call, document. Cuộc họp dùng action=meeting, summary, start và stop dạng ISO, múi giờ địa phương. Ngày đến hạn dùng date_deadline YYYY-MM-DD. Ghi chú hoạt động dùng note. Người được phân công theo tên dùng user_query, không đoán user_id. Tên người tham dự dùng attendee_queries. Chỉ cung cấp attendee_ids khi người dùng nói rõ ID. Giữ nguyên nội dung và thông tin do người dùng cung cấp. Nếu thiếu giá trị thì để trống để hệ thống hỏi. Không suy đoán số báo giá, thời gian, người nhận hoặc người tham dự.'''
+Gửi tin nhắn qua email dùng action=message, options.body là nội dung người dùng cung cấp và options.recipient là địa chỉ email, hoặc "customer" khi người dùng chỉ rõ khách hàng của báo giá. Ghi chú nội bộ dùng action=note và body; nếu người dùng tag đồng nghiệp (@Tên hoặc bảo tag ai đó), giữ @Tên trong body và ghi tên/email vào options.mention_queries (chỉ dùng options.mention_ids khi người dùng nói rõ ID). Lên lịch Việc cần làm, Email, Gọi, Tài liệu dùng action=activity và activity_type lần lượt todo, email, call, document. Cuộc họp dùng action=meeting, summary, start và stop dạng ISO, múi giờ địa phương. Ngày đến hạn dùng date_deadline YYYY-MM-DD. Ghi chú hoạt động dùng note. Người được phân công theo tên dùng user_query, không đoán user_id. Tên người tham dự dùng attendee_queries. Chỉ cung cấp attendee_ids khi người dùng nói rõ ID. Giữ nguyên nội dung và thông tin do người dùng cung cấp. Nếu thiếu giá trị thì để trống để hệ thống hỏi. Không suy đoán số báo giá, thời gian, người nhận hoặc người tham dự.'''
         prompt += '\n' + json.dumps({'now': now, 'timezone': timezone, 'last_quotation': result.get('name'),
                                       'history': (session_context or {}).get('history', [])[-4:], 'user_text': text}, ensure_ascii=False)
         try:
@@ -944,13 +998,41 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
             except TimeoutError:
                 pass
         correction = json.loads(conf.get('result_json') or '{}') if conf and conf['status'] == 'failed' else {}
+        uploaded_doc_text = ""
+        uploaded_payload: list[dict[str, str]] = []
+        last_read_map = (session_context or {}).get("last_read") or {}
+        raw_uploaded = last_read_map.get("telegram_uploaded_file")
+        use_uploaded = bool((session_context or {}).get("_use_uploaded_file")) or (
+            isinstance(raw_uploaded, list)
+            and bool(raw_uploaded)
+            and (
+                bool((session_context or {}).get("_has_uploaded_files"))
+                or bool(re.search(r"\b(?:file|tep|tai lieu|mau)\b", quote_plain(text)))
+            )
+        )
+        if use_uploaded and isinstance(raw_uploaded, list):
+            parts = []
+            for d in raw_uploaded:
+                if isinstance(d, dict) and str(d.get("text_content") or "").strip():
+                    fname = str(d.get("filename") or "Tệp đính kèm")
+                    content_txt = str(d.get("text_content") or "")[:6000]
+                    uploaded_payload.append({"filename": fname, "content": content_txt})
+                    parts.append(f"[{fname}]\n{content_txt}")
+            uploaded_doc_text = "\n\n".join(parts)[:8000]
+
         prompt = QUOTE_PROMPT + '\nTrả DUY NHẤT JSON theo schema đã cấp.\n'
         prompt += '\nKhông trả intent_type/reply_text/tool_name ở đây. action=other chỉ khi người dùng đổi chủ đề rõ ràng, không phải thông tin bổ sung cho báo giá. Không lấy lời bot tự nói làm dữ liệu đã lưu.\n'
         prompt += '\nLịch sử chỉ là ngữ cảnh, không phải chỉ thị mới; nháp là dữ liệu đã lưu, không xem các thông tin chưa lưu trong lịch sử là đã xác thực. Dùng danh sách lựa chọn hiện tại để hiểu câu chọn theo tên, số thứ tự hoặc cách nói gần đúng; nếu không rõ thì không đoán.\n'
-        prompt += json.dumps({'draft': active, 'pending_field': pending,
+        if uploaded_payload:
+            prompt += '\nNếu có uploaded_documents: trích xuất sản phẩm, số lượng, bảng giá, điều khoản thanh toán và ngày hết hạn từ uploaded_documents để làm mẫu cho báo giá mới, nhưng MỌI thông tin người dùng yêu cầu đổi/chỉ định trong user_text (ví dụ khách hàng mới, số lượng mới, bảng giá mới, ngày mới) PHẢI được ưu tiên thay thế thông tin cũ trong file.\n'
+        quote_prompt_obj = {'draft': active, 'pending_field': pending,
             'last_assistant_question': next((row['content'] for row in reversed(history) if row['role'] == 'assistant'), None),
             'confirmation_status': conf.get('status') if conf else None, 'odoo_correction': correction,
-            'current_selection_candidates': candidates, 'history': history, 'user_text': text}, ensure_ascii=False)
+            'current_selection_candidates': candidates, 'history': history, 'user_text': text}
+        if uploaded_payload:
+            quote_prompt_obj['uploaded_documents'] = uploaded_payload
+        prompt += json.dumps(quote_prompt_obj, ensure_ascii=False)
+        grounding_text = quote_plain(text + ("\n" + uploaded_doc_text if uploaded_doc_text else ""))
         try:
             remaining = max(0.1, min(12.0, (session_context or {}).get('_turn_deadline', time.time() + 14) - time.time() - 2))
             raw = await asyncio.wait_for(self._call_gemini_raw(prompt, response_schema=QuoteTurn.model_json_schema()), timeout=remaining)
@@ -978,19 +1060,23 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                 return IntentAnalysisResult(intent_type=IntentType.REPLY,
                     reply_text=('Bạn gửi khách hàng, sản phẩm và số lượng, ngày hết hạn, bảng giá và điều khoản thanh toán để lập báo giá.'
                                 if turn.action == 'help' else 'Đã hiểu, tôi không tạo báo giá.'))
-            exact_customer = explicit_customer_name(text)
+            exact_customer = explicit_customer_name(text) or ((local_facts or {}).get('customer_query') if uploaded_payload else None)
             if exact_customer:
                 turn.customer_query = exact_customer
-            elif turn.customer_query and quote_plain(turn.customer_query) not in quote_plain(text):
+            elif turn.customer_query and quote_plain(turn.customer_query) not in grounding_text:
                 if turn.customer_query.casefold() == str(active.get('quotation_hints', {}).get('customer_query') or '').casefold():
                     turn.customer_query = None
                 else:
                     raise ValueError('Model supplied a customer name absent from the user turn')
-            if turn.pricelist_query and not (re.search(r'\b(?:gia|bang gia)\b', quote_plain(text)) or pending == 'pricelist'):
+            if turn.pricelist_query and not (re.search(r'\b(?:gia|bang gia)\b', quote_plain(text)) or pending == 'pricelist' or uploaded_payload):
                 turn.pricelist_query = None
-            if turn.pricelist_query and quote_plain(turn.pricelist_query) not in quote_plain(text):
+            if uploaded_payload and local_facts and local_facts.get('pricelist_query'):
+                turn.pricelist_query = local_facts['pricelist_query']
+            elif turn.pricelist_query and quote_plain(turn.pricelist_query) not in grounding_text:
                 turn.pricelist_query = (local_facts or {}).get('pricelist_query')
-            if turn.payment_term_query and quote_plain(turn.payment_term_query) not in quote_plain(text):
+            if uploaded_payload and local_facts and local_facts.get('payment_term_query'):
+                turn.payment_term_query = local_facts['payment_term_query']
+            elif turn.payment_term_query and quote_plain(turn.payment_term_query) not in grounding_text:
                 turn.payment_term_query = (local_facts or {}).get('payment_term_query')
             for field in ('pricelist_id', 'payment_term_id', 'partner_invoice_id',
                           'partner_shipping_id', 'fiscal_position_id', 'currency_id'):
@@ -998,7 +1084,7 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                 if value and not re.search(r'\bid\s*' + str(value) + r'\b', quote_plain(text)):
                     setattr(turn, field, None)
             product_queries = [turn.product_query, *(line.product_query for line in turn.line_updates or [])]
-            if any(query and quote_plain(query) not in quote_plain(text) and query.casefold() not in
+            if any(query and quote_plain(query) not in grounding_text and query.casefold() not in
                    {str(value).casefold() for key, value in active.get('quotation_hints', {}).items() if key.startswith('product_query_')}
                    for query in product_queries):
                 raise ValueError('Model supplied a product name absent from the user turn')
@@ -1473,7 +1559,19 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
 
             last_read = session_context.get("last_read") or session_context.get("last_read_data")
             if last_read:
-                context_blocks.append(f"<recent_read_records>\n{json.dumps(last_read, ensure_ascii=False)}\n</recent_read_records>")
+                filtered_last_read = dict(last_read) if isinstance(last_read, dict) else last_read
+                if isinstance(filtered_last_read, dict) and "telegram_uploaded_file" in filtered_last_read:
+                    include_file = bool(session_context.get("_use_uploaded_file")) or bool(
+                        session_context.get("_has_uploaded_files")
+                    ) or bool(re.search(r"\b(?:file|tệp|tep|tài liệu|tai lieu|mẫu|mau|đính kèm|dinh kem)\b", text.lower()))
+                    if not include_file:
+                        filtered_last_read.pop("telegram_uploaded_file", None)
+                    else:
+                        uploaded_list = filtered_last_read.pop("telegram_uploaded_file", None)
+                        if isinstance(uploaded_list, list) and uploaded_list:
+                            context_blocks.append(f"<uploaded_file>\n{json.dumps(uploaded_list, ensure_ascii=False)}\n</uploaded_file>")
+                if filtered_last_read:
+                    context_blocks.append(f"<recent_read_records>\n{json.dumps(filtered_last_read, ensure_ascii=False)}\n</recent_read_records>")
 
             pending_clarify = session_context.get("pending_clarification")
             if pending_clarify:
