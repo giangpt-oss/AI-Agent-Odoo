@@ -366,7 +366,7 @@ async def _collect(params, context):
         if prior and prior['status'] == 'completed':
             result = json.loads(prior.get('result_json') or '{}')
             name = result.get('name') or (f"Odoo ID {result['id']}" if result.get('id') else 'này')
-            return [f'Báo giá {name} đã được tạo trên Odoo. Menu tùy chọn của nháp đã xác nhận không còn mở để sửa; dùng nút Chỉnh sửa trên PDF hiện hành nếu cần thay đổi báo giá này.']
+            return [f'Báo giá {name} đã được tạo trên Odoo. Menu tùy chọn của nháp đã xác nhận không còn mở để sửa; hãy nhập yêu cầu sửa kèm mã {name} hoặc trả lời PDF hiện hành.']
         if prior and prior['status'] in ('executing', 'unknown_result', 'manual_closed_unknown'):
             return [f"Yêu cầu tạo báo giá {prior['operation_id']} đang ở trạng thái {prior['status']}; chưa thể mở lại menu của nháp này. Hãy kiểm tra kết quả thao tác trước khi chỉnh sửa hoặc tạo lại."]
         recovered = copy.deepcopy(previous)

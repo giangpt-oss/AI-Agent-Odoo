@@ -17,6 +17,79 @@ from app.services.confirmation_service import ConfirmationService
 from app.services.turn_ledger import TurnLedger
 
 
+def test_reviewer_feedback_thread_three_updates_and_switch(tmp_path, monkeypatch):
+    from app.business import quote_saved_interaction
+    settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+    store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
+    monkeypatch.setattr(internal, 'conversation_history_store', store)
+    monkeypatch.setattr(internal, 'turn_ledger', TurnLedger(tmp_path / 'turns.db'))
+    monkeypatch.setattr(internal, 'get_settings', lambda: settings)
+    monkeypatch.setattr('app.core.config.get_settings', lambda: settings)
+    async def identity(telegram_user_id, chat_id):
+        return {'status': 'OK', 'contract_version': 'v2', 'user_id': 42,
+            'name': 'Reviewer', 'tenant': 'https://odoo.invalid', 'database': 'fixture',
+            'odoo_uid': 24, 'telegram_user_id': telegram_user_id, 'chat_id': chat_id,
+            'telegram_binding_id': 'fixture', 'permissions': ['sales.create']}
+    monkeypatch.setattr(internal.gateway_client, 'resolve_identity', identity)
+    a, b = 'a' * 24, 'b' * 24
+    calls = []
+    stale = [False]
+    async def gateway(_context, method, path, payload=None):
+        calls.append((method, path, payload))
+        if path == 'quotations/approval-open':
+            return {'status': 'OK', 'token': payload['token'], 'name': 'S00901',
+                    'order_id': 901, 'version': 'v1', 'company_id': 2,
+                    'message_id': 915}
+        if path == 'quotations/approval-context':
+            if payload.get('name') == 'S00902':
+                return {'status': 'OK', 'token': b, 'name': 'S00902',
+                        'order_id': 902, 'version': 'v1', 'company_id': 2,
+                        'message_id': 916}
+            return {'status': 'ambiguous', 'message': 'Hãy chọn mã báo giá.'}
+        if path == 'quotations/pdf-context':
+            return {'status': 'not_found'}
+        if path == 'quotations/approval-decision':
+            if stale[0]:
+                return {'status': 'stale', 'message': 'PDF đã thay đổi.'}
+            return {'status': 'recorded', 'message': 'Đã chuyển góp ý.'}
+        raise AssertionError(path)
+    monkeypatch.setattr(quote_saved_interaction, 'request', gateway)
+    client = TestClient(create_application(settings=settings))
+    def send(number, text):
+        response = client.post('/internal/v1/telegram/turn', headers={
+            'Authorization': 'Bearer test_gateway_secret_for_quote_turn_12345'}, json={
+            'request_id': f'reviewer-feedback-{number}', 'gateway_user_id': 42,
+            'telegram_user_id': 77, 'chat_id': 77, 'telegram_binding_id': 'fixture',
+            'text': text})
+        assert response.status_code == 200
+        return response.json()['messages'][0]
+    send(0, '/quote_feedback ' + a)
+    for number, text in enumerate(('Chỉnh số lượng lên 4', 'Kiểm tra đơn giá',
+                                   'Giữ nguyên sản phẩm'), 1):
+        assert 'Đã chuyển góp ý' in send(number, text)
+    posts = [payload for method, path, payload in calls
+             if method == 'POST' and path == 'quotations/approval-decision']
+    assert [p['feedback'] for p in posts] == [
+        'Chỉnh số lượng lên 4', 'Kiểm tra đơn giá', 'Giữ nguyên sản phẩm']
+    assert [p['feedback_id'] for p in posts] == [f'reviewer-feedback-{n}' for n in (1, 2, 3)]
+    assert all(p['token'] == a for p in posts)
+    assert 'Đã chuyển góp ý' in send(4, 'S00902: kiểm tra hạn giao hàng')
+    assert [p['token'] for _, path, p in calls if path == 'quotations/approval-decision'][-1] == b
+    pending = store.get_session('https://odoo.invalid', 42, 77, 'fixture',
+                                database='fixture')['pending_clarification']
+    assert pending['kind'] == 'quote_feedback_thread' and pending['name'] == 'S00902'
+    stale[0] = True
+    assert 'PDF đã thay đổi' in send(5, 'Kiểm tra tiếp giá bán')
+    assert store.get_session('https://odoo.invalid', 42, 77, 'fixture',
+                             database='fixture')['pending_clarification'] is None
+    stale[0] = False
+    assert 'Hãy chọn mã' in send(6, 'Góp ý kiểm tra giá')
+    assert store.get_session('https://odoo.invalid', 42, 77, 'fixture',
+                             database='fixture')['pending_clarification']['kind'] == 'quote_feedback_select'
+    assert 'Đã chuyển góp ý' in send(7, 'S00902')
+
+
 @pytest.fixture(autouse=True)
 def quotation_registry_for_explicit_test_settings(monkeypatch):
     # The process-global registry was built at import time, before each test's
@@ -28,6 +101,90 @@ def quotation_registry_for_explicit_test_settings(monkeypatch):
     registry = ToolRegistry()
     register(registry, reporting=False, quotation=True)
     monkeypatch.setattr(unified_executor, 'registry', registry)
+
+
+@pytest.mark.parametrize('message,expected', [
+    ('Chỉnh đơn giá lên 1000000', {'price_unit': 1000000.0}),
+    ('Chỉnh số lượng lên 4', {'quantity': 4.0}),
+    ('Chỉnh đơn giá lên 1000000 và số lượng lên 4',
+     {'price_unit': 1000000.0, 'quantity': 4.0}),
+])
+def test_saved_quote_line_edit_from_telegram_turn(tmp_path, monkeypatch, message, expected):
+    from app.business import quote_saved_interaction
+    settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+    store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
+    monkeypatch.setattr(internal, 'conversation_history_store', store)
+    monkeypatch.setattr(internal, 'turn_ledger', TurnLedger(tmp_path / 'turns.db'))
+    monkeypatch.setattr(internal, 'get_settings', lambda: settings)
+    monkeypatch.setattr('app.core.config.get_settings', lambda: settings)
+    async def identity(telegram_user_id, chat_id):
+        return {'status': 'OK', 'contract_version': 'v2', 'user_id': 42,
+            'name': 'Sale', 'tenant': 'https://odoo.invalid', 'database': 'fixture',
+            'odoo_uid': 5, 'telegram_user_id': telegram_user_id, 'chat_id': chat_id,
+            'telegram_binding_id': 'fixture', 'permissions': ['sales.create']}
+    monkeypatch.setattr(internal.gateway_client, 'resolve_identity', identity)
+    calls = []
+    async def gateway(_context, method, path, payload):
+        calls.append((method, path, payload))
+        return {'status': 'sent'}
+    monkeypatch.setattr(quote_saved_interaction, 'request', gateway)
+    store.set_pending_clarification('https://odoo.invalid', 42, 77, 'fixture', {
+        'kind': 'saved_quote_edit', 'name': 'S00179', 'token': 'f' * 24,
+        'order_id': 178, 'lines': [{'id': 178, 'product_id': [1355, 'Bao cuốn lưng'],
+                                  'product_uom_qty': 4.0, 'price_unit': 0.0}]},
+        database='fixture')
+    client = TestClient(create_application(settings=settings))
+    response = client.post('/internal/v1/telegram/turn', headers={
+        'Authorization': 'Bearer test_gateway_secret_for_quote_turn_12345'}, json={
+        'request_id': 'quote-edit-' + str(len(message)) + '-' + message,
+        'gateway_user_id': 42, 'telegram_user_id': 77, 'chat_id': 77,
+        'telegram_binding_id': 'fixture', 'text': message})
+    assert response.status_code == 200
+    assert 'PDF mới' in response.json()['messages'][0]
+    assert calls == [('POST', 'quotations/pdf-edit',
+                      {'token': 'f' * 24, 'line_id': 178, **expected})]
+
+
+def test_direct_quote_edit_reply_pdf_from_telegram_turn(tmp_path, monkeypatch):
+    from app.business import quote_saved_interaction
+    settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+    store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
+    monkeypatch.setattr(internal, 'conversation_history_store', store)
+    monkeypatch.setattr(internal, 'turn_ledger', TurnLedger(tmp_path / 'turns.db'))
+    monkeypatch.setattr(internal, 'get_settings', lambda: settings)
+    monkeypatch.setattr('app.core.config.get_settings', lambda: settings)
+    async def identity(telegram_user_id, chat_id):
+        return {'status': 'OK', 'contract_version': 'v2', 'user_id': 42,
+            'name': 'Sale', 'tenant': 'https://odoo.invalid', 'database': 'fixture',
+            'odoo_uid': 5, 'telegram_user_id': telegram_user_id, 'chat_id': chat_id,
+            'telegram_binding_id': 'fixture', 'permissions': ['sales.create']}
+    monkeypatch.setattr(internal.gateway_client, 'resolve_identity', identity)
+    calls = []
+    async def gateway(_context, method, path, payload=None):
+        calls.append((method, path, payload))
+        if path == 'quotations/pdf-context':
+            return {'status': 'OK', 'token': 'a' * 24, 'name': 'S00179',
+                'order_id': 178, 'version': 'v1', 'company_id': 2,
+                'lines': [{'id': 178, 'product_id': [1355, 'Bao cuốn lưng'],
+                           'product_uom_qty': 4.0, 'price_unit': 0.0}]}
+        if path == 'quotations/approval-context':
+            return {'status': 'not_found'}
+        return {'status': 'sent'}
+    monkeypatch.setattr(quote_saved_interaction, 'request', gateway)
+    client = TestClient(create_application(settings=settings))
+    response = client.post('/internal/v1/telegram/turn', headers={
+        'Authorization': 'Bearer test_gateway_secret_for_quote_turn_12345'}, json={
+        'request_id': 'direct-quote-edit-reply', 'gateway_user_id': 42,
+        'telegram_user_id': 77, 'chat_id': 77, 'telegram_binding_id': 'fixture',
+        'reply_to_message_id': 701, 'text': 'Chỉnh đơn giá lên 1000000'})
+    assert response.status_code == 200
+    assert 'PDF mới' in response.json()['messages'][0]
+    assert calls == [('GET', 'quotations/pdf-context', {'reply_to_message_id': 701}),
+                     ('GET', 'quotations/approval-context', {'reply_to_message_id': 701}),
+                     ('POST', 'quotations/pdf-edit',
+                      {'token': 'a' * 24, 'line_id': 178, 'price_unit': 1000000.0})]
 
 
 @pytest.fixture
@@ -93,6 +250,99 @@ def optional_menu_turn(tmp_path, monkeypatch):
     return send, draft, seed, confirmations, calls
 
 
+@pytest.mark.parametrize('prior_draft', ['none', 'other', 'malformed'])
+@pytest.mark.parametrize('extractor', ['merged_model', 'fallback'])
+def test_customer_row_stops_before_next_pricelist_in_telegram_turn(
+        tmp_path, monkeypatch, prior_draft, extractor):
+    customer = '87 và PK Mô Phỏng'
+    price = 'Bệnh Viện'
+    product = 'Thiết bị mô phỏng'
+    message = '\n'.join((customer, price, '07/01/2027', 'Thanh toán ngay',
+                         product, 'Số lượng 5'))
+    settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345',
+        AGENT_TO_GATEWAY_SECRET='test_agent_secret_for_quote_turn_123456')
+    store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
+    monkeypatch.setattr(internal, 'conversation_history_store', store)
+    monkeypatch.setattr(workflow, 'store', store)
+    monkeypatch.setattr(quote_collector, 'store', store)
+    monkeypatch.setattr(internal, 'turn_ledger', TurnLedger(tmp_path / 'turns.db'))
+    monkeypatch.setattr(internal, 'get_settings', lambda: settings)
+    monkeypatch.setattr(natural_pipeline, 'get_settings', lambda: settings)
+    monkeypatch.setattr('app.core.config.get_settings', lambda: settings)
+    model = json.dumps({'action': 'update', 'customer_query': customer + '\n' + price,
+        'pricelist_query': price, 'validity_date': '2027-01-07',
+        'payment_term_query': 'Thanh toán ngay', 'product_query': product,
+        'quantity': 5}, ensure_ascii=False)
+    second = model if extractor == 'merged_model' else RuntimeError('mock model unavailable')
+    responses = [second] if prior_draft == 'malformed' else ['{"action":"start"}', second]
+    monkeypatch.setattr(natural_pipeline.NaturalPipeline, '_call_gemini_raw',
+                        AsyncMock(side_effect=responses))
+
+    async def identity(telegram_user_id, chat_id):
+        return {'status': 'OK', 'contract_version': 'v2', 'user_id': 42,
+                'name': 'Sale', 'tenant': 'https://odoo.invalid',
+                'database': 'fixture', 'odoo_uid': 5,
+                'telegram_user_id': telegram_user_id, 'chat_id': chat_id,
+                'telegram_binding_id': 'fixture', 'permissions': ['sales.create']}
+    monkeypatch.setattr(internal.gateway_client, 'resolve_identity', identity)
+    observed = []
+    rows = {
+        ('partners', customer): {'id': 131494, 'display_name': customer},
+        ('pricelists', price): {'id': 3, 'name': price, 'display_name': price + ' (VND)'},
+        ('payment_terms', 'Thanh toán ngay'): {'id': 1, 'name': 'Thanh toán ngay'},
+        ('products', product): {'id': 22, 'name': product},
+    }
+    async def lookup(_context, method, path, params):
+        assert method == 'GET' and path == 'quotations/lookup'
+        key = (params['kind'], params['query'])
+        observed.append(key)
+        assert key in rows
+        return {'items': [rows[key]], 'exact_match_unique': True,
+                'unique_query_match': True}
+    monkeypatch.setattr(quote_collector, 'request', lookup)
+    monkeypatch.setattr(quote_collector, 'resume_quote', AsyncMock(return_value=None))
+    monkeypatch.setattr(workflow, 'prepare', AsyncMock(return_value=['menu placeholder']))
+    client = TestClient(create_application(settings=settings))
+    def send(number, text):
+        response = client.post('/internal/v1/telegram/turn', headers={
+            'Authorization': 'Bearer test_gateway_secret_for_quote_turn_12345'}, json={
+            'request_id': f'customer-boundary-{extractor}-{prior_draft}-{number}',
+            'gateway_user_id': 42, 'telegram_user_id': 77, 'chat_id': 77,
+            'telegram_binding_id': 'fixture', 'text': text})
+        assert response.status_code == 200
+        return response.json()
+    if prior_draft == 'other':
+        store.set_active_draft('https://odoo.invalid', 42, 77, 'fixture', {
+            'draft_type': 'quotation', 'draft_id': 'old-quote', 'version': 1,
+            'content': 'old', 'quotation_data': {'partner_id': 999,
+                'pricelist_id': 888, 'validity_date': '2026-12-01',
+                'payment_term_id': 777, 'lines': [{'product_id': 666, 'quantity': 9}]},
+            'quotation_hints': {'customer_query': 'Khách cũ'}}, database='fixture')
+    elif prior_draft == 'malformed':
+        store.set_active_draft('https://odoo.invalid', 42, 77, 'fixture', {
+            'draft_type': 'quotation', 'draft_id': 'malformed-quote', 'version': 1,
+            'content': 'old', 'quotation_data': {'validity_date': '2027-01-07',
+                'lines': [{'quantity': 5.0}]},
+            'quotation_hints': {'customer_query': customer + '\n' + price,
+                'pricelist_query': price, 'payment_term_query': 'Thanh toán ngay',
+                'product_query_1': product}}, database='fixture')
+    if prior_draft != 'malformed':
+        send(1, 'tạo báo giá mới')
+    reply = send(2, message)
+    draft = store.get_session('https://odoo.invalid', 42, 77, 'fixture',
+                              database='fixture')['active_draft']
+    assert reply['messages'] == ['menu placeholder']
+    assert draft['quotation_hints']['customer_query'] == customer
+    assert draft['quotation_data']['partner_id'] == 131494
+    assert draft['quotation_data']['pricelist_id'] == 3
+    assert draft['quotation_data']['validity_date'] == '2027-01-07'
+    assert draft['quotation_data']['payment_term_id'] == 1
+    assert draft['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 5.0}]
+    assert observed == [('partners', customer), ('payment_terms', 'Thanh toán ngay'),
+                        ('products', product), ('pricelists', price)]
+
+
 @pytest.mark.parametrize('model_result', ['success', 'fallback'])
 def test_numbered_customer_name_in_multiline_telegram_turn(tmp_path, monkeypatch, model_result):
     settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
@@ -106,8 +356,8 @@ def test_numbered_customer_name_in_multiline_telegram_turn(tmp_path, monkeypatch
     monkeypatch.setattr(internal, 'get_settings', lambda: settings)
     monkeypatch.setattr(natural_pipeline, 'get_settings', lambda: settings)
     monkeypatch.setattr('app.core.config.get_settings', lambda: settings)
-    bad_model = json.dumps({'action': 'update', 'customer_query': 'và PK Hoàn Mỹ',
-        'line_updates': [{'line_index': 1, 'product_query': 'và PK Hoàn Mỹ', 'quantity': 87.0},
+    bad_model = json.dumps({'action': 'update', 'customer_query': 'và PK Mô Phỏng',
+        'line_updates': [{'line_index': 1, 'product_query': 'và PK Mô Phỏng', 'quantity': 87.0},
                          {'line_index': 2, 'product_query': 'Bao tay', 'quantity': 3.0}]}, ensure_ascii=False)
     second = bad_model if model_result == 'success' else RuntimeError('mock model unavailable')
     monkeypatch.setattr(natural_pipeline.NaturalPipeline, '_call_gemini_raw',
@@ -125,7 +375,7 @@ def test_numbered_customer_name_in_multiline_telegram_turn(tmp_path, monkeypatch
         assert method == 'GET' and path == 'quotations/lookup'
         observed.append((params['kind'], params['query']))
         rows = {
-            ('partners', '87 và PK Hoàn Mỹ'): {'id': 131494, 'display_name': '87 và PK Hoàn Mỹ'},
+            ('partners', '87 và PK Mô Phỏng'): {'id': 131494, 'display_name': '87 và PK Mô Phỏng'},
             ('payment_terms', 'Thanh toán ngay'): {'id': 1, 'name': 'Thanh toán ngay'},
             ('products', 'Bao tay'): {'id': 22, 'name': 'Bao tay'},
             ('pricelists', 'Thương mại'): {'id': 3, 'name': 'KH thương mại',
@@ -150,22 +400,22 @@ def test_numbered_customer_name_in_multiline_telegram_turn(tmp_path, monkeypatch
         return response.json()
 
     send(1, 'tạo báo giá mới')
-    reply = send(2, '87 và PK Hoàn Mỹ\nThương mại\n07/01/2027\nThanh toán ngay\nBao tay\nSố lượng 3')
+    reply = send(2, '87 và PK Mô Phỏng\nThương mại\n07/01/2027\nThanh toán ngay\nBao tay\nSố lượng 3')
     draft = store.get_session('https://odoo.invalid', 42, 77, 'fixture',
                               database='fixture')['active_draft']
     assert reply['messages'] == ['menu placeholder']
-    assert draft['quotation_hints']['customer_query'] == '87 và PK Hoàn Mỹ'
+    assert draft['quotation_hints']['customer_query'] == '87 và PK Mô Phỏng'
     assert draft['quotation_data']['partner_id'] == 131494
     assert draft['quotation_data']['validity_date'] == '2027-01-07'
     assert draft['quotation_data']['payment_term_id'] == 1
     assert draft['quotation_data']['pricelist_id'] == 3
     assert draft['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 3.0}]
-    assert observed == [('partners', '87 và PK Hoàn Mỹ'), ('payment_terms', 'Thanh toán ngay'),
+    assert observed == [('partners', '87 và PK Mô Phỏng'), ('payment_terms', 'Thanh toán ngay'),
                         ('products', 'Bao tay'), ('pricelists', 'Thương mại')]
     poisoned = deepcopy(draft)
     poisoned['quotation_data']['lines'] = [{'quantity': 87.0}, {'quantity': 3.0}]
     poisoned['quotation_data'].pop('pricelist_id')
-    poisoned['quotation_hints'].update({'product_query_1': 'và PK Hoàn Mỹ',
+    poisoned['quotation_hints'].update({'product_query_1': 'và PK Mô Phỏng',
         'product_query_2': 'Bao tay', 'pricelist_lookup_pending': True})
     poisoned['quotation_hints'].pop('product_label_1', None)
     poisoned['quotation_hints'].pop('pricelist_label', None)
@@ -182,7 +432,7 @@ def test_numbered_customer_name_in_multiline_telegram_turn(tmp_path, monkeypatch
     assert recovered['quotation_data']['validity_date'] == '2027-01-07'
     assert recovered['quotation_data']['payment_term_id'] == 1
     assert recovered['quotation_data']['pricelist_id'] == 3
-    assert ('products', 'và PK Hoàn Mỹ') not in observed
+    assert ('products', 'và PK Mô Phỏng') not in observed
 
 
 @pytest.mark.parametrize('phase', ['menu', 'done', 'summary'])
@@ -351,7 +601,7 @@ def test_customer_retry_and_combined_facts_through_telegram_turn(tmp_path, monke
             return {'items': [{'id': 3, 'name': 'KH bệnh viện',
                                'display_name': 'KH bệnh viện (VND)'}], 'exact_match_unique': True}
         rows = {
-            'partners': {'id': 11, 'display_name': 'An Nhiên Spa - Đông Y'},
+            'partners': {'id': 11, 'display_name': 'Minh Hoạ Spa - Đông Y'},
             'products': {'id': 22, 'display_name': 'Bao tay'},
             'payment_terms': {'id': 19, 'display_name': '30 ngày'},
             'pricelists': {'id': 33, 'display_name': 'Thương mại'},
@@ -378,12 +628,12 @@ def test_customer_retry_and_combined_facts_through_telegram_turn(tmp_path, monke
     missing = send(2, 'Tên khách hàng: Bệnh viện đa khoa TPHCM')
     assert ('partners', 'Bệnh viện đa khoa TPHCM') in observed
     assert 'Không tìm thấy' in missing[0]
-    send(3, 'An Nhiên Spa - Đông Y')
+    send(3, 'Minh Hoạ Spa - Đông Y')
     session = store.get_session('https://odoo.invalid', 42, 77, 'fixture', database='fixture')
     assert session['active_draft']['quotation_data']['partner_id'] == 11
-    assert session['active_draft']['quotation_hints']['customer_query'] == 'An Nhiên Spa - Đông Y'
+    assert session['active_draft']['quotation_hints']['customer_query'] == 'Minh Hoạ Spa - Đông Y'
 
-    prompt = 'Lên giúp mình báo giá cho An Nhiên Spa - Đông Y, 2 Bao tay, hết hạn ngày 16/12/2026, thanh toán 30 ngày nhé'
+    prompt = 'Lên giúp mình báo giá cho Minh Hoạ Spa - Đông Y, 2 Bao tay, hết hạn ngày 16/12/2026, thanh toán 30 ngày nhé'
     response = send(4, prompt, chat=88)
     assert len(response) == 1 and 'Bạn muốn dùng bảng giá nào trong Odoo?' in response[0]
     assert '1. Thương mại' in response[0]
