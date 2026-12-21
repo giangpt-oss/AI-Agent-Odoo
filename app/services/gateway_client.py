@@ -88,8 +88,9 @@ class GatewayClient:
                 logger.warning("Gateway identity resolve returned %s: %s", resp.status_code, resp.text)
                 return None
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as e:
-            logger.error("Network error calling Gateway identity resolve: %s", e)
-            raise GatewayServiceError(f"Không thể kết nối đến Gateway: {e}") from e
+            err_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            logger.error("Network error calling Gateway identity resolve: %s", err_detail)
+            raise GatewayServiceError(f"Không thể kết nối đến Gateway: {err_detail}") from e
         except (GatewayServiceError, GatewayContractIncompatibleError):
             raise
         except Exception as e:

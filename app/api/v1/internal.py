@@ -407,11 +407,12 @@ async def handle_telegram_turn(
     cache_scope = None
     knowledge_turn = False
     quotation_turn = False
+    quotation_readonly_turn = False
     turn_budget = 30.0
     turn_deadline = turn_start_time + 30.0
 
     async def _run_entire_turn() -> list[str]:
-        nonlocal cache_scope, knowledge_turn, quotation_turn
+        nonlocal cache_scope, knowledge_turn, quotation_turn, quotation_readonly_turn
         nonlocal turn_budget, turn_deadline
         if req.uploaded_files:
             file_hashes = [
@@ -733,6 +734,7 @@ async def handle_telegram_turn(
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
             elif (intent_res.tool_name or "").startswith("sales.quotation."):
                 quotation_turn = True
+                quotation_readonly_turn = (intent_res.tool_name == "sales.quotation.collect")
                 turn_budget = 90.0
                 turn_deadline = turn_start_time + turn_budget
                 session_ctx['_turn_deadline'] = turn_deadline
@@ -815,6 +817,8 @@ async def handle_telegram_turn(
         messages = [format_error_message(ErrorCode.TURN_TIMEOUT)]
         if knowledge_turn:
             messages = ["Tra cứu Google Drive chưa hoàn tất trong thời gian cho phép. Hãy thử hỏi cụ thể hơn hoặc gửi link tệp."]
+        elif quotation_readonly_turn:
+            messages = ["Tra cứu dữ liệu báo giá từ Odoo bị quá thời gian phản hồi. Chưa có báo giá nào được tạo trên Odoo; thông tin đã nhập vẫn được giữ trong nháp. Bạn vui lòng nhắn “xem trước” hoặc “tiếp tục” để thử lại."]
         elif quotation_turn:
             messages = ['Chưa nhận được kết quả đầy đủ của bước xử lý báo giá. Hãy hỏi trạng thái theo số báo giá; không gửi lại thao tác để tránh thực hiện trùng.']
     except Exception as e:
