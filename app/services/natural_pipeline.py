@@ -1268,7 +1268,8 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
         from app.business.quote_schema import QuoteTurn
         from app.business.quote_fallback import (
             explicit_customer_name, extract as extract_local_quote,
-            non_creation_intent, pending_field, plain as quote_plain,
+            non_creation_intent, numeric_customer_artifact, pending_field,
+            plain as quote_plain,
         )
         from app.services.intent_prompt import QUOTE_PROMPT
         session_context = session_context or {}
@@ -1414,6 +1415,45 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
             raw = await asyncio.wait_for(self._call_gemini_raw(prompt, response_schema=QuoteTurn.model_json_schema()), timeout=remaining)
             cleaned = raw.strip().removeprefix('```json').removeprefix('```').removesuffix('```').strip()
             turn = QuoteTurn.model_validate_json(cleaned)
+            complete_multiline = ('\n' in text and local_facts and
+                                  all(local_facts.get(field) for field in (
+                                      'customer_query', 'pricelist_query', 'validity_date',
+                                      'payment_term_query', 'line_updates')))
+            if complete_multiline:
+                # These fields have independent line anchors in the user's
+                # actual message. A model may join two rows or parse the
+                # leading digits of a customer name as a product quantity.
+                from app.business.quote_schema import QuoteLineFacts
+                turn.customer_query = local_facts['customer_query']
+                turn.pricelist_query = local_facts['pricelist_query']
+                turn.validity_date = local_facts['validity_date']
+                turn.payment_term_query = local_facts['payment_term_query']
+                turn.product_query = None
+                turn.quantity = None
+                turn.line_updates = [QuoteLineFacts.model_validate(item)
+                                     for item in local_facts['line_updates']]
+            customer_only = (local_facts and local_facts.get('customer_query') and
+                             set(local_facts) <= {'action', 'customer_query'} and
+                             '\n' not in text and (
+                                 explicit_customer_name(text)
+                                 or quote_plain(text).strip() == quote_plain(str(
+                                     (active.get('quotation_hints') or {}).get('customer_query') or '')).strip()
+                                 or pending == 'customer'
+                                 or numeric_customer_artifact(active)
+                                 or bool(re.match(r'^(?:benh vien|phong kham|cong ty|doanh nghiep|truong)\b',
+                                                  quote_plain(text).strip()))
+                             ))
+            if customer_only:
+                # A literal correction changes the customer only. In
+                # particular, its digits and words must not become a line or
+                # a price-list query just because they also look like one.
+                turn.customer_query = local_facts['customer_query']
+                turn.product_query = None
+                turn.quantity = None
+                turn.line_updates = None
+                if (turn.pricelist_query and quote_plain(turn.pricelist_query).strip() ==
+                        quote_plain(turn.customer_query).strip()):
+                    turn.pricelist_query = None
             if safe_non_creation:
                 turn.action = safe_non_creation[0]
                 turn.customer_query = safe_non_creation[1]
@@ -1436,7 +1476,8 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                 return IntentAnalysisResult(intent_type=IntentType.REPLY,
                     reply_text=('Bạn gửi khách hàng, sản phẩm và số lượng, ngày hết hạn, bảng giá và điều khoản thanh toán để lập báo giá.'
                                 if turn.action == 'help' else 'Đã hiểu, tôi không tạo báo giá.'))
-            exact_customer = explicit_customer_name(text) or ((local_facts or {}).get('customer_query') if uploaded_payload else None)
+            exact_customer = explicit_customer_name(text) or ((local_facts or {}).get('customer_query')
+                if uploaded_payload or customer_only else None)
             if exact_customer:
                 turn.customer_query = exact_customer
             elif (local_facts and local_facts.get('customer_query')

@@ -58,7 +58,12 @@ def pending_field(session, draft=None):
 def explicit_customer_name(text):
     normalized, offsets = normalized_with_map(text)
     match = re.search(r'\b(?:ten khach hang|khach hang|khach)\s*:\s*([^,;\n]+)', normalized)
-    return original_slice(text, offsets, *match.span(1)) if match else None
+    if not match:
+        return None
+    value = original_slice(text, offsets, *match.span(1)).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'", '“', '”'):
+        value = value[1:-1].strip()
+    return value or None
 
 
 def non_creation_intent(text):
@@ -79,6 +84,8 @@ def non_creation_intent(text):
 def bare_customer_name(text, pending=None):
     """Accept a literal answer to the customer question or a clear proper name."""
     value = text.strip(' \t\r\n,;.!?')
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'", '“', '”'):
+        value = value[1:-1].strip()
     normalized = plain(value)
     if not value or len(value) > 200 or re.search(r'\bbao gia\b', normalized):
         return None
@@ -92,6 +99,19 @@ def bare_customer_name(text, pending=None):
     if len(words) >= 3 and len([word for word in words if word[:1].isupper()]) >= 2:
         return value
     return None
+
+
+def numeric_customer_artifact(draft):
+    """A saved, unverified product line came from splitting the customer row."""
+    hints = draft.get('quotation_hints') or {}
+    match = re.fullmatch(r'(\d+)\s+(.+)', str(hints.get('customer_query') or ''))
+    lines = (draft.get('quotation_data') or {}).get('lines') or []
+    if not match or not lines or lines[0].get('product_id'):
+        return False
+    tail = plain(match[2]).strip()
+    product = plain(str(hints.get('product_query_1') or '')).strip()
+    return (lines[0].get('quantity') == int(match[1])
+            and product in {tail, re.sub(r'^(?:va)\s+', '', tail)})
 
 
 def _quantity(token):
@@ -586,7 +606,19 @@ def extract(text, draft=None, session=None, today=None, strict=False):
     if labelled_customer:
         facts['customer_query'] = labelled_customer
     elif active and '\n' not in original and ',' not in original and ';' not in original:
-        name = bare_customer_name(original, pending_field(session, draft))
+        hints = draft.get('quotation_hints') or {}
+        last_answer = next((str(row.get('content') or '') for row in reversed(session.get('history') or [])
+                            if row.get('role') == 'assistant'), '')
+        customer_retry = bool(hints.get('customer_query') and
+                              last_answer.startswith('Không tìm thấy ') and
+                              repr(hints['customer_query']) in last_answer)
+        same_customer = plain(original).strip() == plain(str(hints.get('customer_query') or '')).strip()
+        artifact_correction = (numeric_customer_artifact(draft) and
+                               last_answer.startswith('Không tìm thấy ') and
+                               len(original.split()) >= 3 and
+                               plain(original).strip() not in {'benh vien', 'thuong mai', 'mac dinh', 'default'})
+        name = bare_customer_name(original, 'customer' if customer_retry or same_customer or artifact_correction
+                                  else pending_field(session, draft))
         if name:
             facts['customer_query'] = name
             return facts

@@ -26,6 +26,121 @@ def _callback(text):
         expires_at=4102444800)}
 
 
+@pytest.mark.parametrize('model_ok', [True, False])
+def test_customer_correction_full_telegram_chain(tmp_path, monkeypatch, model_ok):
+    """Reproduce the whole failed conversation, including fresh and stale drafts."""
+    settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345',
+        AGENT_TO_GATEWAY_SECRET='test_agent_secret_for_quote_turn_123456')
+    store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
+    monkeypatch.setattr(internal, 'conversation_history_store', store)
+    monkeypatch.setattr(workflow, 'store', store)
+    monkeypatch.setattr(quote_collector, 'store', store)
+    monkeypatch.setattr(internal, 'turn_ledger', TurnLedger(tmp_path / 'turns.db'))
+    monkeypatch.setattr(internal, 'get_settings', lambda: settings)
+    monkeypatch.setattr(natural_pipeline, 'get_settings', lambda: settings)
+    monkeypatch.setattr('app.core.config.get_settings', lambda: settings)
+
+    async def identity(telegram_user_id, chat_id):
+        return {'status': 'OK', 'contract_version': 'v2', 'user_id': 42,
+            'name': 'Sale', 'tenant': 'https://odoo.invalid', 'database': 'fixture',
+            'odoo_uid': 5, 'telegram_user_id': telegram_user_id, 'chat_id': chat_id,
+            'telegram_binding_id': 'fixture', 'permissions': ['sales.create']}
+    monkeypatch.setattr(internal.gateway_client, 'resolve_identity', identity)
+
+    def model(prompt, **_kwargs):
+        if not model_ok:
+            raise RuntimeError('model unavailable')
+        text = json.loads(prompt[prompt.index('{"draft":'):])['user_text']
+        if text == 'tạo báo giá mới':
+            result = {'action': 'start'}
+        elif '\n' in text:
+            result = {'action': 'update', 'customer_query': 'PK Hoàn Mỹ Bệnh Viện',
+                'pricelist_query': 'Bệnh Viện', 'validity_date': '2027-01-07',
+                'payment_term_query': 'Thanh toán ngay',
+                'line_updates': [{'line_index': 1, 'product_query': 'và PK Hoàn Mỹ', 'quantity': 87}]}
+        elif text.startswith('Tên khách hàng:'):
+            result = {'action': 'update', 'customer_query': '" 87 và PK Mô Phỏng"'}
+        elif text == '87 và PK Mô Phỏng':
+            result = {'action': 'update', 'customer_query': 'và PK Hoàn Mỹ',
+                'product_query': 'và PK Hoàn Mỹ', 'quantity': 87}
+        elif text == 'Bệnh viện đa khoa Thành Phố':
+            result = {'action': 'update', 'pricelist_query': text}
+        else:
+            result = {'action': 'update'}
+        return json.dumps(result, ensure_ascii=False)
+    monkeypatch.setattr(natural_pipeline.NaturalPipeline, '_call_gemini_raw',
+                        AsyncMock(side_effect=model))
+
+    lookups = []
+    product_reads = [0]
+    async def lookup(_context, method, path, params):
+        assert method == 'GET' and path == 'quotations/lookup'
+        key = (params['kind'], params['query'])
+        lookups.append(key)
+        rows = {
+            ('partners', '87 và PK Mô Phỏng'): {'id': 131494, 'display_name': '87 và PK Mô Phỏng'},
+            ('partners', 'Bệnh viện đa khoa Thành Phố'): {'id': 131495, 'display_name': 'Bệnh viện đa khoa Thành Phố'},
+            ('payment_terms', 'Thanh toán ngay'): {'id': 1, 'name': 'Thanh toán ngay'},
+            ('products', 'Bao tay'): {'id': 22, 'name': 'Bao tay'},
+            ('pricelists', 'Bệnh Viện'): {'id': 3, 'name': 'Bệnh Viện', 'display_name': 'Bệnh Viện (VND)'},
+        }
+        assert key in rows, f'unexpected Odoo lookup: {key}'
+        if key[0] == 'products':
+            product_reads[0] += 1
+            if product_reads[0] < 3:
+                return {'items': []}
+        return {'items': [rows[key]], 'exact_match_unique': True, 'unique_query_match': True}
+    monkeypatch.setattr(quote_collector, 'request', lookup)
+    monkeypatch.setattr(quote_collector, 'resume_quote', AsyncMock(return_value=None))
+    monkeypatch.setattr(workflow, 'prepare', AsyncMock(return_value=['menu placeholder']))
+    client = TestClient(create_application(settings=settings))
+
+    def send(number, message):
+        response = client.post('/internal/v1/telegram/turn', headers={
+            'Authorization': 'Bearer test_gateway_secret_for_quote_turn_12345'}, json={
+            'request_id': f'customer-chain-{model_ok}-{number}', 'gateway_user_id': 42,
+            'telegram_user_id': 77, 'chat_id': 77, 'telegram_binding_id': 'fixture',
+            'text': message})
+        assert response.status_code == 200
+        draft = store.get_session('https://odoo.invalid', 42, 77, 'fixture',
+                                  database='fixture')['active_draft']
+        return response.json(), draft
+
+    send(0, 'tạo báo giá mới')
+    first, draft = send(1, '87 và PK Mô Phỏng\nBệnh Viện\n07/01/2027\n'
+                            'Thanh toán ngay\nBao tay\nSố lượng 4')
+    assert draft['quotation_hints']['customer_query'] == '87 và PK Mô Phỏng'
+    assert draft['quotation_hints']['product_query_1'] == 'Bao tay'
+    assert draft['quotation_data']['lines'] == [{'quantity': 4.0}]
+    assert draft['quotation_data']['validity_date'] == '2027-01-07'
+    assert lookups == [('partners', '87 và PK Mô Phỏng'),
+                       ('payment_terms', 'Thanh toán ngay'), ('products', 'Bao tay'),
+                       ('pricelists', 'Bệnh Viện')]
+
+    second, draft = send(2, 'Tên khách hàng: " 87 và PK Mô Phỏng"')
+    assert draft['quotation_hints']['customer_query'] == '87 và PK Mô Phỏng'
+    assert draft['quotation_data']['partner_id'] == 131494
+    assert draft['quotation_hints']['product_query_1'] == 'Bao tay'
+    assert ('partners', '" 87 và PK Mô Phỏng"') not in lookups
+
+    third, draft = send(3, '87 và PK Mô Phỏng')
+    assert draft['quotation_hints']['customer_query'] == '87 và PK Mô Phỏng'
+    assert draft['quotation_hints']['product_query_1'] == 'Bao tay'
+    assert draft['quotation_data']['lines'][0]['quantity'] == 4
+    assert ('products', 'và PK Hoàn Mỹ') not in lookups
+
+    send(4, 'có mà')
+    fifth, draft = send(5, 'Bệnh viện đa khoa Thành Phố')
+    assert draft['quotation_hints']['customer_query'] == 'Bệnh viện đa khoa Thành Phố'
+    assert draft['quotation_data']['partner_id'] == 131495
+    assert draft['quotation_hints']['pricelist_query'] == 'Bệnh Viện'
+    assert draft['quotation_data']['lines'][0]['quantity'] == 4
+    assert ('partners', 'Bệnh viện đa khoa Thành Phố') in lookups
+    assert ('pricelists', 'Bệnh viện đa khoa Thành Phố') not in lookups
+    assert ('products', 'và PK Hoàn Mỹ') not in lookups
+
+
 def test_reviewer_feedback_thread_three_updates_and_switch(tmp_path, monkeypatch):
     from app.business import quote_saved_interaction
     settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
@@ -227,7 +342,7 @@ def optional_menu_turn(tmp_path, monkeypatch):
         calls.append((method, path))
         assert method == 'GET'
         if path == 'quotations/salesperson':
-            return {'id': 5, 'name': 'Trần Minh Trúc'}
+            return {'id': 5, 'name': 'Nhân viên Mô Phỏng'}
         assert path == 'quotations/optional-defaults'
         return {'items': {}}
     async def optional_metadata(_ctx, method, path, params):
@@ -257,7 +372,7 @@ def optional_menu_turn(tmp_path, monkeypatch):
                 'optional_fields': {'user_id': 5, 'require_payment': False}},
             'quotation_hints': {'partner_label': 'Khách giả', 'pricelist_label': 'Thương mại',
                 'payment_term_label': 'Thanh toán ngay', 'product_label_1': 'Sản phẩm giả',
-                'optional_labels': {'user_id': 'Trần Minh Trúc'}, 'sale_user_source': 'creator',
+                'optional_labels': {'user_id': 'Nhân viên Mô Phỏng'}, 'sale_user_source': 'creator',
                 'optional': {'phase': phase, 'queue': [], 'button_token': 'old-token'}}},
             database='fixture')
     return send, draft, seed, confirmations, calls
@@ -447,6 +562,29 @@ def test_numbered_customer_name_in_multiline_telegram_turn(tmp_path, monkeypatch
     assert recovered['quotation_data']['pricelist_id'] == 3
     assert ('products', 'và PK Mô Phỏng') not in observed
 
+    # The real failure kept only the false numeric product and had also
+    # overwritten the pending price-list query with a later customer name.
+    poisoned = deepcopy(recovered)
+    poisoned['quotation_data']['lines'] = [{'quantity': 87.0}]
+    poisoned['quotation_data'].pop('pricelist_id')
+    poisoned['quotation_hints'].update({'product_query_1': 'và PK Mô Phỏng',
+        'pricelist_query': 'Bệnh viện đa khoa Thành Phố', 'pricelist_lookup_pending': True})
+    poisoned['quotation_hints'].pop('product_label_1', None)
+    store.set_active_draft('https://odoo.invalid', 42, 77, 'fixture', poisoned,
+                           database='fixture', expected_version=recovered['version'],
+                           expected_draft_id=recovered['draft_id'])
+    store.append_turn('https://odoo.invalid', 42, 77, 'fixture', 'user',
+                      'Bệnh viện đa khoa Thành Phố', database='fixture')
+    store.append_turn('https://odoo.invalid', 42, 77, 'fixture', 'assistant',
+                      "Không tìm thấy 'và PK Mô Phỏng' trong Odoo. Hãy cung cấp tên hoặc mã chính xác.",
+                      database='fixture')
+    send(4, 'xem báo giá')
+    repaired = store.get_session('https://odoo.invalid', 42, 77, 'fixture',
+                                 database='fixture')['active_draft']
+    assert repaired['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 3.0}]
+    assert repaired['quotation_hints']['pricelist_query'] == 'Thương mại'
+    assert repaired['quotation_data']['pricelist_id'] == 3
+
 
 @pytest.mark.parametrize('phase', ['menu', 'done', 'summary'])
 def test_reopen_optional_menu_through_telegram_and_select_number(optional_menu_turn, phase):
@@ -456,7 +594,7 @@ def test_reopen_optional_menu_through_telegram_and_select_number(optional_menu_t
     text = reply['messages'][0]
     assert all(group in text for group in ('BÁN HÀNG', 'GIAO HÀNG', 'XUẤT HÓA ĐƠN', 'THEO DÕI'))
     assert all(f'{number}. ' in text for number in range(1, 20))
-    assert '1. Nhân viên sales: Trần Minh Trúc' in text
+    assert '1. Nhân viên sales: Nhân viên Mô Phỏng' in text
     assert '4. Thanh toán online: Tắt' in text
     assert reply['inline_buttons']['0'][0][0]['text'] == 'Bỏ qua'
     assert draft()['draft_id'] == before['draft_id']
@@ -516,7 +654,7 @@ def test_menu_defaults_edit_skip_and_confirmation_payload_through_telegram(optio
         calls.append((method, path))
         assert method == 'GET'
         if path == 'quotations/salesperson':
-            return {'id': 5, 'name': 'Trần Minh Trúc'}
+            return {'id': 5, 'name': 'Nhân viên Mô Phỏng'}
         assert path == 'quotations/optional-defaults'
         assert params['partner_id'] == 11 and params['pricelist_id'] == 33
         assert params['payment_term_id'] == 19 and params['selected_user_id'] == 5
@@ -608,7 +746,7 @@ def test_customer_retry_and_combined_facts_through_telegram_turn(tmp_path, monke
     async def lookup(_context, _method, path, params):
         assert path == 'quotations/lookup'
         observed.append((params['kind'], params['query']))
-        if params['kind'] == 'partners' and params['query'] == 'Bệnh viện đa khoa TPHCM':
+        if params['kind'] == 'partners' and params['query'] == 'Bệnh viện đa khoa Thành Phố':
             return {'items': []}
         if params['kind'] == 'pricelists' and params['query'] == 'Giá cho KH bệnh viện (VND)':
             return {'items': []}
@@ -640,8 +778,8 @@ def test_customer_retry_and_combined_facts_through_telegram_turn(tmp_path, monke
         assert response.status_code == 200
         return response.json()['messages']
     send(1, 'Tạo giúp mình một báo giá')
-    missing = send(2, 'Tên khách hàng: Bệnh viện đa khoa TPHCM')
-    assert ('partners', 'Bệnh viện đa khoa TPHCM') in observed
+    missing = send(2, 'Tên khách hàng: Bệnh viện đa khoa Thành Phố')
+    assert ('partners', 'Bệnh viện đa khoa Thành Phố') in observed
     assert 'Không tìm thấy' in missing[0]
     send(3, 'Minh Hoạ Spa - Đông Y')
     session = store.get_session('https://odoo.invalid', 42, 77, 'fixture', database='fixture')
@@ -711,7 +849,7 @@ def test_pricelist_answer_never_becomes_product_in_new_or_old_telegram_draft(tmp
         assert method == 'GET' and path == 'quotations/lookup'
         calls.append((params['kind'], params['query']))
         if params['kind'] == 'partners':
-            return {'items': [{'id': 15, 'display_name': 'Bệnh viện đa khoa TPHCM'}],
+            return {'items': [{'id': 15, 'display_name': 'Bệnh viện đa khoa Thành Phố'}],
                     'exact_match_unique': True}
         if params['kind'] == 'products':
             assert params['query'] == 'Bao tay'
@@ -736,7 +874,7 @@ def test_pricelist_answer_never_becomes_product_in_new_or_old_telegram_draft(tmp
                                  database='fixture')['active_draft']
 
     send(201, 1, 'Tạo giúp mình một báo giá')
-    send(201, 2, 'Tên khách hàng: Bệnh viện đa khoa TPHCM')
+    send(201, 2, 'Tên khách hàng: Bệnh viện đa khoa Thành Phố')
     prompt = send(201, 3, 'bệnh viện')
     assert draft(201)['quotation_data']['pricelist_id'] == 3
     assert draft(201)['quotation_data']['lines'] == []
@@ -749,7 +887,7 @@ def test_pricelist_answer_never_becomes_product_in_new_or_old_telegram_draft(tmp
         'draft_type': 'quotation', 'draft_id': 'legacy_price', 'version': 1,
         'content': 'Báo giá nháp', 'quotation_data': {'partner_id': 15,
             'pricelist_id': 3, 'lines': [{}]}, 'quotation_hints': {
-            'partner_label': 'Bệnh viện đa khoa TPHCM', 'pricelist_label': 'KH bệnh viện (VND)',
+            'partner_label': 'Bệnh viện đa khoa Thành Phố', 'pricelist_label': 'KH bệnh viện (VND)',
             'pricelist_query': 'bệnh viện', 'product_query_1': 'bệnh viên',
             'product_query_1_needs_confirmation': True}}, database='fixture')
     legacy_prompt = send(202, 1, 'xem nháp báo giá')

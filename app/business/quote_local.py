@@ -154,7 +154,7 @@ def _extract_payment_term_phrase(text: str, draft: dict) -> tuple[str | None, st
     return None, text
 
 
-def _pricelist_reply(text, draft):
+def _pricelist_reply(text, draft, session=None):
     """Keep the user's exact label while a quotation is waiting for a price list."""
     if draft.get('draft_type') != 'quotation':
         return None
@@ -168,6 +168,13 @@ def _pricelist_reply(text, draft):
                and selection.get('kind') in (None, 'pricelists')) or bool(hints.get('pricelist_lookup_pending'))
     if not explicit and not waiting:
         return None
+    if not explicit:
+        last_answer = next((str(row.get('content') or '') for row in reversed((session or {}).get('history') or [])
+                            if row.get('role') == 'assistant'), '')
+        # A failed lookup for another field is a correction turn, even if a
+        # price-list lookup is also pending in the saved draft.
+        if last_answer.startswith('Không tìm thấy ') and repr(hints.get('pricelist_query')) not in last_answer:
+            return None
     candidate = (explicit[1] if explicit else text).strip()
     candidate = re.sub(r'\s+(?:đấy|ấy|nhé|ạ|đi)$', '', candidate, flags=re.I).strip(' .,!')
     normalized = _plain(candidate)
@@ -228,7 +235,7 @@ def interpret(text, draft, session=None):
                    and req_plain in {_plain(str(row.get('display_name') or '')), _plain(str(row.get('name') or ''))}]
         if len(matches) == 1:
             return {'action': 'update', 'selected_id': matches[0]}
-    price = _pricelist_reply(text, draft)
+    price = _pricelist_reply(text, draft, session)
     if price is not None:
         return {'action': 'update', 'pricelist_query': price}
     if re.fullmatch(r'(?:tôi )?(?:xác nhận|đồng ý)(?: tạo| thực hiện)?(?: báo giá)?(?: theo bản vừa xem| theo bản xem trước| này)?', lower):
