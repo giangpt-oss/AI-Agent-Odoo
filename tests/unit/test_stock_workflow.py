@@ -32,7 +32,7 @@ class TestStockLocalParsing:
 
     def test_interpret_stock_flow_backorder_flag(self):
         r1 = interpret_stock_flow("hoàn tất giao hàng WH/OUT/00018")
-        assert r1["backorder"] == "create"
+        assert "backorder" not in r1
         r2 = interpret_stock_flow("hoàn tất giao hàng WH/OUT/00018 không tạo backorder")
         assert r2["backorder"] == "cancel"
 

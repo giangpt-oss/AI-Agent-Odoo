@@ -5,7 +5,7 @@ from datetime import datetime, UTC
 from pathlib import Path
 from typing import List, Optional
 
-from app.services.confirmation_service import ConfirmationPreview, InlineButtonsMessage
+from app.services.confirmation_service import ConfirmationPreview, InlineButtonsMessage, OptionButtonsMessage
 from app.services.file_service import file_service
 
 logger = logging.getLogger(__name__)
@@ -18,6 +18,8 @@ def decode_messages(messages_json: str) -> list[str]:
             labels = item.get('button_labels')
             messages.append(ConfirmationPreview(item['text'], item['confirmation_id'],
                                                 tuple(labels) if labels else None))
+        elif isinstance(item, dict) and item.get('options'):
+            messages.append(OptionButtonsMessage(item['text'], item['options']))
         elif isinstance(item, dict) and item.get('inline_keyboard'):
             messages.append(InlineButtonsMessage(item['text'], item['inline_keyboard']))
         else:
@@ -117,7 +119,9 @@ class TurnLedger:
         messages_json = json.dumps([
             {"text": message, "confirmation_id": message.confirmation_id,
              "button_labels": message.button_labels}
-            if isinstance(message, ConfirmationPreview) else message
+            if isinstance(message, ConfirmationPreview) else
+            {"text": str(message), "options": message.options}
+            if isinstance(message, OptionButtonsMessage) else message
             if not isinstance(message, InlineButtonsMessage) else
             {"text": str(message), "inline_keyboard": message.inline_keyboard}
             for message in messages

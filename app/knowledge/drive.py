@@ -345,6 +345,35 @@ async def answer_from_indexed_drive(question, user_id, document):
     return messages
 
 
+def _fold_vi_text(text: str) -> str:
+    import unicodedata
+    s = unicodedata.normalize("NFD", (text or "").replace("đ", "d").replace("Đ", "D"))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", s.casefold()).strip()
+
+
+def _drive_link_preference(question: str) -> tuple[bool, bool]:
+    """Return (hide_links, links_requested), evaluating natural Vietnamese negations BEFORE positive link cues."""
+    folded = _fold_vi_text(question)
+    link_noun = r"(?:link|url|lien ket|duong dan|duong link)"
+    neg_cue = r"(?:khong|dung|bo|tranh|mien|khoi|chua)"
+    hide_re = re.compile(rf"\b{neg_cue}\s+(?:[a-z0-9]+\s+){{0,4}}{link_noun}\b")
+    for clause in re.split(r"[,;.!?\n]+", folded):
+        if hide_re.search(clause):
+            return True, False
+    links_requested = bool(re.search(rf"\b{link_noun}\b", folded))
+    return False, links_requested
+
+
+def _strip_urls(text: str) -> str:
+    cleaned = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", text)
+    cleaned = re.sub(r"\s*\(\s*https?://[^)\s]+\s*\)", "", cleaned)
+    cleaned = re.sub(r"https?://[^\s<>]+", "", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
+    return cleaned.strip()
+
+
 async def _answer_from_evidence(question, evidence):
     prompt = re.sub(r"https?://[^\s<>]+", "", question).strip() or "Tóm tắt nội dung tài liệu."
     try:
@@ -360,7 +389,35 @@ async def _answer_from_evidence(question, evidence):
     clean_answer = re.sub(r"\s*\[Nguồn\s*\[\d+\][^\]]*\]", "", answer, flags=re.IGNORECASE)
     clean_answer = re.sub(r"[ \t]+([.,;:!?])", r"\1", clean_answer)
     clean_answer = re.sub(r"\n{3,}", "\n\n", clean_answer).strip()
-    source_names = list(dict.fromkeys(results[index - 1].title for index in citations if 1 <= index <= len(results)))
+    # Evaluate hide_links BEFORE links_requested and duplicate-title auto-linking.
+    hide_links, links_requested = _drive_link_preference(question)
+    if hide_links:
+        clean_answer = _strip_urls(clean_answer)
+    # Only use metadata from evidence returned by the authorized Drive query.
+    sources = {}
+    for index in citations:
+        if not 1 <= index <= len(results):
+            continue
+        item = results[index - 1]
+        _, locations = sources.setdefault(item.source_id, (item.title, []))
+        parts = []
+        for key, prefix in (("sheet", "Sheet "), ("page", "trang "), ("section", "")):
+            value = item.source.get(key)
+            if value is not None and str(value).strip():
+                parts.append(prefix + " ".join(str(value).split())[:160])
+        location = " · ".join(parts)
+        if location and location not in locations:
+            locations.append(location)
+    titles = [title.casefold() for title, _ in sources.values()]
+    source_names = []
+    for file_id, (title, locations) in sources.items():
+        duplicate_title = titles.count(title.casefold()) > 1
+        id_suffix = f" (ID: {file_id})" if (hide_links and duplicate_title and re.fullmatch(r"[\w-]+", file_id, re.ASCII)) else ""
+        label = title + id_suffix + (" — " + ", ".join(locations) if locations else "")
+        if (not hide_links and (links_requested or duplicate_title)
+                and re.fullmatch(r"[\w-]+", file_id, re.ASCII)):
+            label += f"\nhttps://drive.google.com/open?id={file_id}"
+        source_names.append(label)
     if len(source_names) == 1:
         footer = f"\n\nNguồn: {source_names[0]}"
     elif source_names:

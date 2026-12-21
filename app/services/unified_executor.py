@@ -56,6 +56,21 @@ class UnifiedExecutor(ReadHandler, PrepareWriteHandler, ConfirmationHandler):
         user_info: dict[str, Any],
     ) -> list[str]:
         """Thực thi IntentAnalysisResult với deadline kiểm soát toàn turn."""
+        from app.services.action_policy import allows
+
+        if (
+            intent.intent_type in (IntentType.ACTION_CONFIRM, IntentType.ACTION_CANCEL)
+            and not intent.confirmation_id
+            and not intent.parameters.get("confirmation_id")
+            and isinstance((session_context or {}).get("_decision"), tuple)
+        ):
+            dec_verb, dec_cid = session_context["_decision"]
+            expected_verb = "confirm" if intent.intent_type == IntentType.ACTION_CONFIRM else "cancel"
+            if dec_verb == expected_verb and dec_cid:
+                intent.confirmation_id = dec_cid
+
+        if not allows(intent, self.registry, session_context or {}):
+            return ["Thao tác chưa được xác minh. Vui lòng xem lại yêu cầu và dùng đúng nút trên bản xem trước."]
         now_ts = time.time()
         remaining_time = max(0.5, deadline - now_ts)
 

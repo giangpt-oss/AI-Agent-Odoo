@@ -75,34 +75,80 @@ def structured_quote(text, draft):
     return {'action': 'update', 'customer_query': customer, 'pricelist_query': pricelist, 'line_updates': lines}
 
 
+def _normalized_with_map(text: str) -> tuple[str, list[int]]:
+    chars: list[str] = []
+    offsets: list[int] = []
+    for idx, ch in enumerate(text):
+        folded = unicodedata.normalize('NFD', ch.casefold().replace('đ', 'd'))
+        for piece in folded:
+            if unicodedata.category(piece) != 'Mn':
+                chars.append(piece)
+                offsets.append(idx)
+    return ''.join(chars), offsets
+
+
+def _parse_date_clause(text: str) -> str | None:
+    """Parse DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, YYYY-MM-DD, or DD/MM/YY."""
+    s = _plain(text)
+    m_iso = re.fullmatch(r'(?:(?:ngay\s+)?het\s+han(?:\s+bao\s+gia)?(?:\s+la|\s+ngay|\s*:)?\s+|ngay\s+)?(\d{4})[/-](\d{1,2})[/-](\d{1,2})', s)
+    if m_iso:
+        try:
+            return date(int(m_iso[1]), int(m_iso[2]), int(m_iso[3])).isoformat()
+        except ValueError:
+            return None
+    m_dmy = re.fullmatch(
+        r'(?:(?:ngay\s+)?(?:het\s+han|hieu\s+luc\s+den|co\s+hieu\s+luc\s+den)(?:\s+bao\s+gia)?(?:\s+la|\s+ngay|\s*:)?\s+|ngay\s+)?'
+        r'(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})',
+        s,
+    )
+    if m_dmy:
+        year = int(m_dmy[3])
+        if year < 100:
+            year += 2000
+        try:
+            return date(year, int(m_dmy[2]), int(m_dmy[1])).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
 def _extract_payment_term_phrase(text: str, draft: dict) -> tuple[str | None, str]:
-    """Extract canonical Vietnamese/English payment term (including comma-containing terms) and return (term, remaining_text)."""
+    """Extract canonical Vietnamese/English payment term (accent/case/spacing tolerant) and return (term, remaining_text)."""
+    norm, offsets = _normalized_with_map(text)
+    prefix = r'(?:(?:dieu\s+khoan(?:\s+thanh\s+toan)?|dktt|phuong\s+thuc(?:\s+thanh\s+toan)?)(?:\s+la|\s*:)?\s*)?'
     patterns = [
-        (r'(?:điều khoản(?: thanh toán)?(?:\s+là|\s*:)?\s*)?(\d+%\s*trả ngay\s*,\s*còn lại trả trong\s+\d+\s*ngày)', None),
-        (r'(?:điều khoản(?: thanh toán)?(?:\s+là|\s*:)?\s*)?(trong\s+\d+\s*ngày\s*,\s*giảm\s+\d+(?:[.,]\d+)?%\s*trong\s+\d+\s*ngày)', None),
-        (r'(?:điều khoản(?: thanh toán)?(?:\s+là|\s*:)?\s*)?(\d+\s*ngày\s*,\s*vào ngày\s+\d+)', None),
-        (r'(?:điều khoản(?: thanh toán)?(?:\s+là|\s*:)?\s*)?(\d+\s*ngày sau ngày cuối tháng kế tiếp)', None),
-        (r'(?:điều khoản(?: thanh toán)?(?:\s+là|\s*:)?\s*)?(?:thanh toán\s+)?(cuối tháng kế tiếp|cuối tháng sau)', 'Cuối tháng kế tiếp'),
-        (r'(?:điều khoản(?: thanh toán)?(?:\s+là|\s*:)?\s*)?(?:thanh toán|trả)(?:\s+tiền)?\s+ngay(?:\s+lập tức)?(?:\s+nhé|\s+ạ)?', 'Thanh toán ngay'),
-        (r'\bimmediate\s+payment\b', 'Immediate Payment'),
-        (r'(?:điều khoản(?: thanh toán)?(?:\s+là|\s*:)?\s*|thanh toán(?:\s+trong|\s+là|\s*:)?\s+|trả(?:\s+tiền)?\s+trong\s+)(\d+)\s*ngày(?:\s+nhé|\s+ạ)?', '{days} ngày'),
+        (prefix + r'(\d+\s*%\s*tra\s+ngay\s*,?\s*(?:con\s+lai(?:\s+tra)?\s+)?(?:trong\s+)?\d+\s*ngay)', None),
+        (prefix + r'(trong\s+\d+\s*ngay\s*,?\s*giam\s+\d+(?:[.,]\d+)?\s*%\s*trong\s+\d+\s*ngay)', None),
+        (prefix + r'(\d+\s*ngay\s*,?\s*vao\s+ngay\s+\d+)', None),
+        (prefix + r'(\d+\s*ngay\s+sau\s+(?:ngay\s+)?cuoi\s+thang\s+(?:ke\s+tiep|sau|toi))', '{days} ngày sau ngày cuối tháng kế tiếp'),
+        (prefix + r'(?:thanh\s+toan\s+)?(cuoi\s+thang\s+(?:ke\s+tiep|sau|toi)|het\s+thang\s+sau|end\s+of\s+(?:following|next)\s+month)', 'Cuối tháng kế tiếp'),
+        (prefix + r'(?:(?:thanh\s+toan|tra(?:\s+tien)?|tt)\s+ngay(?:\s+lap\s+tuc)?|ngay\s+lap\s+tuc)(?:\s+nhe|\s+a)?\b', 'Thanh toán ngay'),
+        (prefix + r'\bimmediate(?:\s+payment)?\b', 'Immediate Payment'),
+        (r'(?:(?:dieu\s+khoan(?:\s+thanh\s+toan)?|dktt)(?:\s+la|\s*:)?\s+|(?:thanh\s+toan|tt)(?:\s+trong|\s+sau|\s+la|\s*:)?\s+|tra(?:\s+tien)?\s+(?:trong|sau)\s+|net\s+)(\d+)\s*(?:ngay|days?|d)\b(?:\s+nhe|\s+a)?', '{days} ngày'),
+        (r'\bnet\s*(\d+)\b', '{days} ngày'),
     ]
     for pat, template in patterns:
-        m = re.search(pat, text, flags=re.I)
+        m = re.search(pat, norm, flags=re.I)
         if m:
+            orig_start = offsets[m.start()]
+            orig_end = offsets[m.end() - 1] + 1
             if template is None:
-                term_val = m.group(1).strip()
+                # Preserve exact user slice when accented, or normalize cleanly
+                g_start = offsets[m.start(1)]
+                g_end = offsets[m.end(1) - 1] + 1
+                term_val = text[g_start:g_end].strip()
             elif '{days}' in template:
-                term_val = template.format(days=m.group(1))
+                days_match = re.search(r'\d+', m.group(1))
+                term_val = template.format(days=days_match.group(0) if days_match else m.group(1))
             else:
                 term_val = template
-            rest = (text[:m.start()] + ' ' + text[m.end():]).strip(' ,;-\t\r\n')
-            rest = re.sub(r'^(?:và|va)\s+|\s+(?:và|va)$', '', rest, flags=re.I).strip(' ,;-')
+            rest = (text[:orig_start] + ' ' + text[orig_end:]).strip(' ,;-\t\r\n|')
+            rest = re.sub(r'^(?:và|va)\s+|\s+(?:và|va)$', '', rest, flags=re.I).strip(' ,;-|')
             return term_val, rest
-    # Bare "<N> ngày" when validity_date is already filled on draft (unambiguously payment term!)
+    # Bare "<N> ngày" / "<N>ngay" / "<N> days" when validity_date is already filled on draft (unambiguously payment term!)
     qdata = draft.get('quotation_data') or {}
     if qdata.get('validity_date') and not qdata.get('payment_term_id'):
-        m_bare = re.fullmatch(r'\s*(\d+)\s*ngày(?:\s+nhé|\s+ạ)?\s*', text, flags=re.I)
+        m_bare = re.fullmatch(r'\s*(\d+)\s*(?:ngay|days?|d)(?:\s+nhe|\s+a)?\s*', norm, flags=re.I)
         if m_bare:
             return f"{m_bare.group(1)} ngày", ""
     return None, text
@@ -175,9 +221,11 @@ def interpret(text, draft, session=None):
             displayed_ids = selection.get('ids') or []
             if 1 <= number <= len(displayed_ids):
                 return {'action': 'update', 'selected_id': displayed_ids[number - 1]}
-        requested = re.sub(r'^(?:chọn|lấy)\s+', '', text, flags=re.I).casefold()
+        requested = re.sub(r'^(?:chọn|lấy)\s+', '', text, flags=re.I).strip()
+        req_plain = _plain(requested)
         matches = [row['id'] for row in candidate.get('data', {}).get('items', [])
-                   if row.get('id') in selection.get('ids', []) and requested == str(row.get('display_name') or row.get('name', '')).casefold()]
+                   if row.get('id') in selection.get('ids', [])
+                   and req_plain in {_plain(str(row.get('display_name') or '')), _plain(str(row.get('name') or ''))}]
         if len(matches) == 1:
             return {'action': 'update', 'selected_id': matches[0]}
     price = _pricelist_reply(text, draft)
@@ -238,15 +286,12 @@ def interpret(text, draft, session=None):
     match = re.fullmatch(r'(?:giao sau |thời gian giao hàng(?: là)? |nhập(?: là)? )(\d+) ngày', lower)
     if match:
         return {'action': 'update', 'customer_lead': float(match[1])}
-    match = re.fullmatch(r'(?:ngày )?hết hạn(?: báo giá)?(?: là| ngày|:)?\s+(\d{1,2})/(\d{1,2})/(\d{4})', lower)
-    if not match and not draft.get('quotation_data', {}).get('validity_date'):
-        match = re.fullmatch(r'(?:ngày\s+)?(\d{1,2})/(\d{1,2})/(\d{4})', lower)
-    if match:
-        try:
-            value = date(int(match[3]), int(match[2]), int(match[1])).isoformat()
-        except ValueError:
-            return None
-        return {'action': 'update', 'validity_date': value}
+    parsed_date = _parse_date_clause(text)
+    if parsed_date and (
+        re.search(r'hết hạn|het han|hiệu lực|hieu luc', lower)
+        or not draft.get('quotation_data', {}).get('validity_date')
+    ):
+        return {'action': 'update', 'validity_date': parsed_date}
     term_val, term_rest = _extract_payment_term_phrase(text, draft)
     if term_val:
         if not term_rest:

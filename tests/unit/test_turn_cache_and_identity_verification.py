@@ -5,6 +5,14 @@ from unittest.mock import AsyncMock, patch, MagicMock
 from fastapi.testclient import TestClient
 
 from app.main import create_application
+from app.services.context_scope import scope
+from app.domain.gateway_context import GatewayUserContext
+
+
+def retry_scope():
+    return json.dumps(scope(GatewayUserContext(user_id=1, telegram_user_id=123, chat_id=123,
+                                               telegram_binding_id="bind_1")))
+
 from app.services.turn_ledger import TurnLedger
 from app.services.gateway_client import GatewayServiceError
 
@@ -168,7 +176,7 @@ def test_valid_retry_returns_cached_turn_without_reexecuting(turn_cache_env):
 
     p_hash = hashlib.sha256("Chào bot".encode()).hexdigest()
     ledger.record_turn_start("req_valid_retry_1", 1, 123, 123, "bind_1", p_hash)
-    ledger.record_turn_completed("req_valid_retry_1", ["Chào bạn, mình có thể giúp gì?"], "[null, null]")
+    ledger.record_turn_completed("req_valid_retry_1", ["Chào bạn, mình có thể giúp gì?"], retry_scope())
 
     mock_identity = {
         "user_id": 1,
@@ -209,7 +217,7 @@ async def test_preview_buttons_are_returned_on_a_verified_retry(tmp_path):
                'chat_id': 123, 'text': 'Tạo báo giá', 'telegram_binding_id': 'bind_1'}
     ledger.record_turn_start(payload['request_id'], 1, 123, 123, 'bind_1',
                              hashlib.sha256(payload['text'].encode()).hexdigest())
-    ledger.record_turn_completed(payload['request_id'], [ConfirmationPreview('Bản xem trước', 'c_0123abcd')], '[null, null]')
+    ledger.record_turn_completed(payload['request_id'], [ConfirmationPreview('Bản xem trước', 'c_0123abcd')], retry_scope())
     identity = {'user_id': 1, 'name': 'User A', 'login': 'user@example.com',
                 'telegram_binding_id': 'bind_1', 'permissions': []}
     with patch('app.api.v1.internal.turn_ledger', ledger), \

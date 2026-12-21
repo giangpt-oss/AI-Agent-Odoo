@@ -745,9 +745,9 @@ async def test_confirmed_quote_resumes_only_for_missing_fields(quote_runtime, mo
         assert message.confirmation_id != cid
         execute.assert_not_called()
     else:
-        assert 'Đang tạo báo giá' in message
-        execute.assert_awaited_once()
-        attempt = confirmations.get_confirmation(execute.call_args.kwargs['operation_id'])
+        assert message.confirmation_id != cid
+        execute.assert_not_called()
+        attempt = confirmations.get_confirmation(message.confirmation_id)
         assert attempt['operation_id'] != confirmations.get_confirmation(cid)['operation_id']
         assert json.loads(attempt['arguments_json'])['custom_fields'] == {'x_reference': 'ABC'}
 
@@ -1753,3 +1753,108 @@ async def test_pricelist_search_strips_bang_gia_prefix_and_khach_hang_alias(quot
     alias_result = await collector.lookup_reference(context, 'pricelists', 'Bảng giá cho khách hàng thương mại', {})
     assert queries == ['Bảng giá cho khách hàng thương mại', 'khách hàng thương mại', 'KH thương mại']
     assert alias_result['items'][0]['id'] == 2
+
+
+@pytest.mark.asyncio
+async def test_p12_new_draft_collect_to_preview_uses_direct_confirmation_without_prepare_jobs(quote_runtime, monkeypatch):
+    """P1.2: new draft built via current collect flow reaches preview directly without remember/prepare-jobs."""
+    from app.services.confirmation_service import ConfirmationPreview
+
+    context, _, confirmations = quote_runtime
+    recorded_requests: list[tuple[str, str, dict]] = []
+
+    async def fake_collector_req(_ctx, method, path, params=None):
+        recorded_requests.append((method, path, dict(params or {})))
+        assert method == 'GET' and path == 'quotations/lookup'
+        kind = (params or {}).get('kind')
+        if kind == 'partners':
+            return {'items': [{'id': 11, 'display_name': 'Công ty Demo'}], 'exact_match_unique': True}
+        if kind == 'pricelists':
+            return {'items': [{'id': 33, 'display_name': 'Giá thương mại'}], 'exact_match_unique': True}
+        if kind == 'payment_terms':
+            return {'items': [{'id': 19, 'display_name': 'Thanh toán ngay'}], 'exact_match_unique': True}
+        if kind == 'products':
+            return {'items': [{'id': 22, 'display_name': 'Bao tay Demo', 'list_price': 100000}], 'exact_match_unique': True}
+        return {'items': []}
+
+    async def fake_workflow_req(ctx, method, path, params=None):
+        recorded_requests.append((method, path, dict(params or {})))
+        assert method == 'GET'
+        if path == 'quotations/salesperson':
+            return {'id': ctx.odoo_uid, 'name': 'Sale Demo', 'source': 'creator'}
+        if path == 'quotations/optional-defaults':
+            return {'company_id': 1, 'items': {}}
+        raise AssertionError(f'Unexpected workflow request: {method} {path}')
+
+    monkeypatch.setattr(collector, 'request', fake_collector_req)
+    monkeypatch.setattr(workflow, 'request', fake_workflow_req)
+
+    # Start + collect all required facts WITHOUT calling workflow.remember('quotation_preparation_job', ...)
+    r_start = await collector.collect({
+        'action': 'start',
+        'customer_query': 'Công ty Demo',
+        'pricelist_query': 'Giá thương mại',
+        'validity_date': '2026-12-30',
+        'payment_term_query': 'Thanh toán ngay',
+        'line_updates': [{'line_index': 1, 'product_query': 'Bao tay Demo', 'quantity': 2.0}],
+    }, context)
+    assert '1. Nhân viên sales' in str(r_start[0])
+    sess_before_skip = workflow.session(context)
+    assert 'quotation_preparation_job' not in (sess_before_skip.get('last_read') or {})
+    assert confirmations.list_pending_confirmations(user_id=1, chat_id=7, telegram_binding_id='fixture-binding') == []
+
+    # Skip optional fields via production quote_optional.handle('Bỏ qua', ...) -> directly emits ConfirmationPreview
+    r_preview = await quote_optional.handle('Bỏ qua', context, sess_before_skip)
+    assert r_preview is not None
+    assert isinstance(r_preview[0], ConfirmationPreview)
+    sess_final = workflow.session(context)
+    draft = sess_final['active_draft']
+    assert draft['quotation_data']['partner_id'] == 11
+    assert draft['quotation_data']['pricelist_id'] == 33
+    assert draft['quotation_data']['payment_term_id'] == 19
+    assert draft['quotation_data']['validity_date'] == '2026-12-30'
+    assert draft['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 2.0}]
+    assert 'quotation_preparation_job' not in (sess_final.get('last_read') or {})
+
+    pending = confirmations.list_pending_confirmations(user_id=1, chat_id=7, telegram_binding_id='fixture-binding')
+    assert len(pending) == 1
+    assert pending[0]['draft_id'] == draft['draft_id']
+    assert pending[0]['draft_version'] == draft['version']
+    assert pending[0]['confirmation_id'] == r_preview[0].confirmation_id
+
+    paths = [path for _, path, _ in recorded_requests]
+    assert 'quotations/salesperson' in paths
+    assert 'quotations/optional-defaults' in paths
+    assert not any('prepare-jobs' in p for p in paths)
+    assert not any('/actions' in p for p in paths)
+
+
+@pytest.mark.asyncio
+async def test_p12_legacy_prepare_job_stale_version_never_overwrites_newer_draft_or_creates_button(quote_runtime, monkeypatch):
+    """P1.2 compatibility: stale quotation_preparation_job from older draft_version never overwrites newer draft or creates a button."""
+    context, _, confirmations = quote_runtime
+    await collector.collect({'action': 'start', 'quantity': 2.0}, context)
+    v1_draft = workflow.session(context)['active_draft']
+    assert v1_draft['version'] == 1
+
+    # Simulate a legacy session holding a prepare-job pointer from v1
+    workflow.remember(context, 'quotation_preparation_job', {
+        'job_id': 'qprep_legacy_v1',
+        'draft_id': v1_draft['draft_id'],
+        'draft_version': v1_draft['version'],
+    })
+
+    # User updates draft to v2 (quantity=5.0)
+    await collector.collect({'action': 'update', 'quantity': 5.0}, context)
+    v2_draft = workflow.session(context)['active_draft']
+    assert v2_draft['version'] > v1_draft['version']
+    assert v2_draft['quotation_data']['lines'][0]['quantity'] == 5.0
+
+    # Replying 'có' MUST NOT match the stale v1 quotation_preparation_job or create an approval button
+    pipeline = natural_module.NaturalPipeline()
+    monkeypatch.setattr(pipeline, '_call_gemini_raw', AsyncMock(side_effect=AssertionError('should not invoke LLM')))
+    res = await pipeline.analyze_input('có', context, workflow.session(context))
+    assert not (res.tool_name == 'sales.quotation.collect' and res.parameters.get('action') == 'status')
+    assert res.intent_type != IntentType.ACTION_CONFIRM
+    assert workflow.session(context)['active_draft']['quotation_data']['lines'][0]['quantity'] == 5.0
+    assert confirmations.list_pending_confirmations(user_id=1, chat_id=7, telegram_binding_id='fixture-binding') == []

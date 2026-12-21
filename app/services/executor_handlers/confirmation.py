@@ -27,16 +27,7 @@ class ConfirmationHandler:
         binding_id = context.telegram_binding_id or "default"
 
         if not conf_id:
-            pending_list = self.confirmation_service.list_pending_confirmations(
-                user_id=context.user_id, chat_id=chat_id, telegram_binding_id=binding_id
-            )
-            if len(pending_list) == 1:
-                conf_id = pending_list[0]["confirmation_id"]
-            elif len(pending_list) > 1:
-                options = "\n".join(f"• {c['confirmation_id']}: {c['preview_text'][:200]}" for c in pending_list)
-                return [f"⚠️ Bạn đang có nhiều thao tác chờ xác nhận. Vui lòng chọn mã cụ thể:\n{options}"]
-            else:
-                return ["⚠️ Không tìm thấy thao tác nào đang chờ xác nhận."]
+            return ["Hãy chọn đúng nút trên bản xem trước cần xử lý."]
 
         # 1. Claim nguyên tử và lấy dữ liệu đóng băng
         ok, claim_msg, conf_data = self.confirmation_service.claim_and_validate(
@@ -189,6 +180,32 @@ class ConfirmationHandler:
             self.confirmation_service.mark_unknown(conf_id, "Bản ghi thiếu operation_id, chuyển sang đối soát thủ công.", execution_token=exec_token)
             return ["⚠️ Thao tác thiếu mã đối soát (operation_id) hợp lệ, chuyển sang đối soát thủ công."]
 
+        pin = {}
+        if norm_action.startswith(("gmail.", "calendar.", "workspace.")):
+            from app.domain.gateway_context import build_gateway_user_context
+            pin = (conf_data.get("target_snapshot") or {}).get("_google_pin")
+            required = "calendar.write" if norm_action.startswith("calendar.") else norm_action
+            try:
+                raw = await self.gateway_client.resolve_identity(telegram_user_id, chat_id)
+                current = build_gateway_user_context(raw) if raw else None
+            except Exception:
+                current = None
+            if (not current or current.user_id != context.user_id or current.telegram_binding_id != binding_id
+                    or not current.owner_key or current.owner_key != conf_data.get("owner_key")
+                    or not current.google_account_id or not current.google_selection_version
+                    or pin != {"google_account_id": current.google_account_id,
+                               "google_selection_version": current.google_selection_version}):
+                message = "Không xác minh được tài khoản hoặc quyền Google. Hãy xem lại trên tài khoản hiện hành."
+                self.confirmation_service.mark_failed(conf_id, message, execution_token=exec_token)
+                return [message]
+            if not current.has_permission(required):
+                message = (
+                    "Tài khoản Google đã mất quyền hoặc cần xác thực lại. "
+                    "Thao tác đã bị chặn; vui lòng mở Portal để kết nối lại tài khoản Google rồi thử lại."
+                )
+                self.confirmation_service.mark_failed(conf_id, message, execution_token=exec_token)
+                return [message]
+
         # Ghi nhận dispatch_started_at trước khi gọi mạng; chỉ dispatch nếu token và lease còn hiệu lực
         if not self.confirmation_service.mark_dispatched(conf_id, execution_token=exec_token):
             return ["⚠️ Phiên xử lý thao tác đã hết hạn hoặc không còn hiệu lực. Vui lòng thử lại."]
@@ -206,6 +223,7 @@ class ConfirmationHandler:
                 action=action,
                 arguments=arguments,
                 timeout=call_timeout,
+                **pin,
             )
 
             status = gw_res.get("status")
@@ -337,16 +355,7 @@ class ConfirmationHandler:
         binding_id = context.telegram_binding_id or "default"
 
         if not conf_id:
-            pending_list = self.confirmation_service.list_pending_confirmations(
-                user_id=context.user_id, chat_id=chat_id, telegram_binding_id=binding_id
-            )
-            if len(pending_list) == 1:
-                conf_id = pending_list[0]["confirmation_id"]
-            elif len(pending_list) > 1:
-                options = "\n".join(f"• {c['confirmation_id']}: {c['preview_text'][:200]}" for c in pending_list)
-                return [f"⚠️ Bạn đang có nhiều thao tác chờ. Vui lòng chọn mã để hủy:\n{options}"]
-            else:
-                return ["⚠️ Không tìm thấy thao tác nào đang chờ xác nhận để hủy."]
+            return ["Hãy chọn đúng nút trên bản xem trước cần xử lý."]
 
         success, msg = self.confirmation_service.cancel_confirmation(
             confirmation_id=conf_id,
@@ -414,7 +423,23 @@ class ConfirmationHandler:
                 return [f"✅ Thao tác `{target_id}` đã được thực thi thành công."]
             if c_status == "cancelled":
                 return [f"ℹ️ Thao tác `{target_id}` đã được hủy bỏ an toàn."]
+            if c_status == "pending":
+                exp_raw = conf.get("expires_at")
+                if exp_raw:
+                    try:
+                        exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                        if not exp_dt.tzinfo:
+                            exp_dt = exp_dt.replace(tzinfo=UTC)
+                        if datetime.now(UTC) > exp_dt:
+                            return [f"⌛ Thao tác `{target_id}` đã hết hạn xác nhận (quá 5 phút). Vui lòng tạo yêu cầu mới."]
+                    except Exception:
+                        pass
+                return [f"⏳ Thao tác `{target_id}` đang chờ bạn xác nhận qua nút trên bản xem trước."]
+            if c_status == "expired":
+                return [f"⌛ Thao tác `{target_id}` đã hết hạn xác nhận. Vui lòng tạo yêu cầu mới."]
             if c_status == "failed":
+                if str(conf.get("action", "")).startswith(("gmail.", "calendar.", "workspace.")):
+                    return ["Thao tác Google đã thất bại. Vui lòng kiểm tra tài khoản và tạo bản xem trước mới."]
                 if conf.get('action') == 'sales.quotation.create':
                     from app.business.quote_status import quotation_failure_message
                     return [quotation_failure_message(conf.get('error_message'), json.loads(conf.get('result_json') or '{}'))]

@@ -11,6 +11,7 @@ from app.domain.gateway_context import GatewayUserContext
 from app.domain.intent_schema import IntentType
 from app.domain.route_schema import ContextLookupSpec, RouteDecision, RouteDomain, RouteMode
 from app.services.natural_pipeline import NaturalPipeline
+from app.services.context_scope import stamp
 from app.services.turn_router import resolve_grounded_context
 from app.services.workspace_tool_plan import select_tools
 
@@ -217,7 +218,8 @@ def test_grounded_context_ambiguous_two_lists_triggers_clarify(ctx):
     session_ctx = {
         "last_read": {
             "odoo.partners": [{"id": 1, "name": "Khách A"}, {"id": 2, "name": "Khách B"}],
-            "workspace.gmail": [{"id": "m1", "subject": "Mail 1"}, {"id": "m2", "subject": "Mail 2"}],
+            "workspace.gmail": [stamp({"id": "m1", "subject": "Mail 1"}, actor=ctx),
+                                stamp({"id": "m2", "subject": "Mail 2"}, actor=ctx)],
         }
     }
     decision = RouteDecision(

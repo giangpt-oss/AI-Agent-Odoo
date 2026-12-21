@@ -96,10 +96,33 @@ def _requested_line_values(text, lines):
     values = {}
     for index, label in enumerate(labels):
         field = 'quantity' if label[1] in ('so luong', 'sl') else 'price_unit'
-        if field in values:
+        if field in values or (field == 'quantity' and 'quantity_delta' in values):
             return None
+        prefix = normalized[labels[index - 1].end() if index > 0 else 0:label.start()]
         segment = normalized[label.end():labels[index + 1].start() if index + 1 < len(labels) else None]
-        after_connector = re.search(r'\b(?:len|xuong|thanh|la|bang)\s+(.+)', segment)
+        if field == 'quantity':
+            # Relative decrease: "giảm số lượng đi 2", "giảm số lượng bớt 2", "bớt số lượng 2", "trừ số lượng đi 2"
+            is_rel_dec = bool(
+                (re.search(r'\b(?:giam|bot|tru)\b', prefix) and re.search(r'^\s*(?:di|bot|them)\b', segment))
+                or (re.search(r'\b(?:bot|tru)\b', prefix) and not re.search(r'\b(?:xuong|con|thanh|la|bang)\b', segment))
+                or re.search(r'^\s*(?:giam\s+(?:di|bot)|bot\s*(?:di)?|tru\s*(?:di)?)\b', segment)
+            )
+            # Relative increase: "tăng số lượng thêm 2", "tăng số lượng lên thêm 2", "cộng thêm số lượng 2"
+            is_rel_inc = bool(
+                (re.search(r'\b(?:tang|them|cong)\b', prefix) and re.search(r'^\s*(?:len\s+)?(?:them|di)\b', segment))
+                or (re.search(r'\b(?:cong\s+them)\b', prefix) and not re.search(r'\b(?:thanh|la|bang)\b', segment))
+                or re.search(r'^\s*(?:tang\s+(?:len\s+)?them|cong\s+them|them)\b', segment)
+            )
+            if is_rel_dec or is_rel_inc:
+                rel_nums = list(_LINE_NUMBER.finditer(segment))
+                if len(rel_nums) != 1:
+                    return None
+                delta_val = _line_number(rel_nums[0][0], quantity=True)
+                if delta_val is None:
+                    return None
+                values['quantity_delta'] = -float(delta_val) if is_rel_dec else float(delta_val)
+                continue
+        after_connector = re.search(r'\b(?:len|xuong|con|thanh|la|bang)\s+(.+)', segment)
         candidates = list(_LINE_NUMBER.finditer(after_connector[1] if after_connector else segment))
         if len(candidates) != 1:
             return None
@@ -115,7 +138,24 @@ def _saved_pending(opened, token):
         'order_id': opened['order_id'], 'name': opened['name'],
         'version': opened['version'], 'company_id': opened.get('company_id'),
         'lines': opened['lines'], 'optional_items': opened.get('optional_items') or {},
-        'core_summary': opened.get('core_summary') or {}}
+        'core_summary': opened.get('core_summary') or {},
+        'opened_at': time.time()}
+
+
+_SAVED_EDIT_CANCEL_RE = re.compile(
+    r'^(?:huy(?:\s+(?:bo|di|sua|chinh sua|ban nhap|nhap|bao gia|thao tac|chon))?'
+    r'|thoat(?:\s+(?:sua|chinh sua))?'
+    r'|thoi(?:\s+khong\s+sua(?:\s+nua)?)?'
+    r'|khong\s+sua(?:\s+nua)?'
+    r'|dung(?:\s+sua|\s+lai)?'
+    r'|bo\s+qua|cancel)$'
+)
+
+_SAVED_EDIT_ESCAPE_RE = re.compile(
+    r'\b(?:tao|lap)\s+(?:(?:mot|1)\s+)?bao\s+gia(?:\s+moi)?\b'
+    r'|\b(?:rfq|don mua|nha cung cap|phieu kho|nhap kho|xuat kho|chuyen kho|'
+    r'lich hop|calendar|gmail|soan email|soan mail|tren drive|tao task|tao cong viec|hom nay co gi|ghi chu)\b'
+)
 
 
 def _feedback_thread(opened, token):
@@ -203,7 +243,11 @@ async def handle(text, context, session, store, pipeline):
         if pending.get('opened_at') and time.time() - pending['opened_at'] > 1800:
             _pending_store(store, context, None)
             return ['Lượt chọn vai trò hoặc báo giá đã hết hạn. Hãy gửi lại góp ý kèm mã báo giá hoặc trả lời PDF duyệt hiện hành.']
-        if plain(text) in ('huy', 'cancel'):
+        norm_role = plain(text).strip(' .!?')
+        if _SAVED_EDIT_ESCAPE_RE.search(norm_role) or text.strip().startswith('/'):
+            _pending_store(store, context, None)
+            return None
+        if _SAVED_EDIT_CANCEL_RE.match(norm_role):
             _pending_store(store, context, None)
             return ['Đã hủy lượt chọn; chưa ghi góp ý hoặc sửa báo giá trên Odoo.']
         if pending['kind'] == 'quote_role_select':
@@ -237,10 +281,11 @@ async def handle(text, context, session, store, pipeline):
         if pending.get('opened_at') and time.time() - pending['opened_at'] > 1800:
             _pending_store(store, context, None)
             return ['Lượt chọn báo giá cần sửa đã hết hạn. Hãy gửi lại yêu cầu sửa kèm mã báo giá hoặc trả lời PDF hiện hành.']
-        if re.search(r'\btao\s+(?:1\s+)?bao\s+gia\s+moi\b', plain(text)):
+        norm_sel = plain(text).strip(' .!?')
+        if _SAVED_EDIT_ESCAPE_RE.search(norm_sel) or text.strip().startswith('/'):
             _pending_store(store, context, None)
             return None
-        if plain(text) in ('huy', 'cancel'):
+        if _SAVED_EDIT_CANCEL_RE.match(norm_sel):
             _pending_store(store, context, None)
             return ['Đã hủy chọn báo giá cần sửa. Báo giá trên Odoo không thay đổi.']
         names = set(re.findall(r'\bS\d{3,}\b', text, re.I))
@@ -285,10 +330,19 @@ async def handle(text, context, session, store, pipeline):
             return [decided.get('message') or 'Bản duyệt này đã cũ. Hãy bấm lại nút trên PDF hiện hành.']
         return [decided.get('message') or 'Chưa chuyển được góp ý; bạn có thể gửi lại.']
     if pending.get('kind') == 'quote_feedback_thread':
-        if plain(text) in ('huy', 'huy gop y', 'cancel'):
+        norm_thread = plain(text)
+        if norm_thread in ('huy', 'huy gop y', 'cancel'):
             _pending_store(store, context, None)
             return [f"Đã kết thúc trao đổi góp ý cho {pending['name']}. Báo giá trên Odoo không thay đổi."]
-        if re.search(r'\b(?:tao\s+(?:1\s+)?bao\s+gia\s+moi|rfq|don mua|nha cung cap)\b', plain(text)):
+        if (
+            text.strip().startswith('/')
+            or re.search(
+                r'\b(?:tao\s+(?:1\s+)?bao\s+gia\s+moi|rfq|don mua|nha cung cap|phieu kho|nhap kho|xuat kho|chuyen kho|'
+                r'lich hop|calendar|gmail|soan email|soan mail|tren drive|tao task|tao cong viec|hom nay co gi)\b',
+                norm_thread,
+            )
+            or ('?' in text and re.search(r'\b(?:lich|hop|email|mail|drive|ton kho|cong viec|task|doanh thu|hom nay)\b', norm_thread))
+        ):
             _pending_store(store, context, None)
             return None
         if time.time() - pending.get('opened_at', 0) > 1800:
@@ -311,14 +365,36 @@ async def handle(text, context, session, store, pipeline):
     if pending.get('kind') != 'saved_quote_edit':
         normalized = plain(text)
         draft = session.get('active_draft') or {}
-        edit_request = (re.search(r'\b(?:chinh|doi|sua)\b', normalized)
+        edit_request = (re.search(r'\b(?:chinh|doi|sua|giam|tang|bot|them)\b', normalized)
             and re.search(r'\b(?:so luong|sl|don gia|gia ban|bang gia|dieu khoan|thanh toan|ngay het han)\b', normalized))
         feedback_hint = (re.search(r'\b(?:gop y|yeu cau chinh sua|chinh|doi|sua|giam|tang|bo sung|can sua)\b', normalized)
             or type(session.get('reply_to_message_id')) is int)
-        allowed_quote_text = (not re.search(r'\b(?:rfq|don mua|nha cung cap|tao bao gia moi)\b', normalized)
-            and not str(draft.get('business_action') or '').startswith('business.purchases.')
-            and draft.get('draft_type') != 'quotation')
         names = set(re.findall(r'\bS\d{3,}\b', text, re.I))
+        completed_quote_draft = False
+        if draft.get('draft_type') == 'quotation' and draft.get('draft_id'):
+            from app.business.workflow import latest_quote_confirmation
+            prior_quote = latest_quote_confirmation(context, draft)
+            completed_quote_draft = bool(prior_quote and prior_quote.get('status') == 'completed')
+        has_other_draft = bool(draft) and not completed_quote_draft
+        in_unsaved_quote = draft.get('draft_type') == 'quotation' and not completed_quote_draft
+        unrelated_topic = bool(
+            not names
+            and type(session.get('reply_to_message_id')) is not int
+            and (
+                '?' in text
+                or re.search(
+                    r'\b(?:doanh thu|bao cao|thong ke|lich|cuoc hop|calendar|email|gmail|mail|drive|'
+                    r'ton kho|phieu kho|nhap kho|xuat kho|chuyen kho|cong viec|task|crm|lead|co hoi)\b',
+                    normalized,
+                )
+            )
+        )
+        allowed_quote_text = (
+            not re.search(r'\b(?:rfq|don mua|nha cung cap|tao bao gia moi)\b', normalized)
+            and (not has_other_draft or bool(names))
+            and not in_unsaved_quote
+            and not unrelated_topic
+        )
         if len(names) > 1 and allowed_quote_text and (edit_request or feedback_hint):
             return ['Hãy nêu một mã báo giá trong mỗi yêu cầu sửa hoặc góp ý.']
         params = {}
@@ -351,9 +427,7 @@ async def handle(text, context, session, store, pipeline):
                 return [approver.get('message') or 'Chưa kiểm tra được ngữ cảnh duyệt; chưa ghi góp ý.']
             if re.search(r'\b(?:gop y|yeu cau chinh sua)\b', normalized):
                 return [approver.get('message') or 'Hãy nêu mã báo giá hoặc trả lời PDF duyệt hiện hành.']
-        if (edit_request and not re.search(r'\b(?:rfq|don mua|nha cung cap)\b', normalized)
-                and not str(draft.get('business_action') or '').startswith('business.purchases.')
-                and draft.get('draft_type') != 'quotation'):
+        if (edit_request and allowed_quote_text):
             opened = await request(context, 'GET', 'quotations/pdf-context', params)
             approver = await request(context, 'GET', 'quotations/approval-context', params)
             if approver.get('status') == 'OK':
@@ -393,6 +467,20 @@ async def handle(text, context, session, store, pipeline):
                 return [opened.get('message') or 'Hãy nêu mã báo giá hoặc trả lời PDF cần sửa.']
         else:
             return None
+    if pending.get('opened_at') and time.time() - pending['opened_at'] > 1800:
+        _pending_store(store, context, None)
+        return [f"Phiên chỉnh sửa báo giá {pending['name']} đã hết hạn. Hãy bấm Sửa trên PDF hiện hành hoặc gửi yêu cầu mới."]
+    norm_edit = plain(text).strip(' .!?')
+    if _SAVED_EDIT_CANCEL_RE.match(norm_edit):
+        _pending_store(store, context, None)
+        return [f"Đã thoát chế độ chỉnh sửa báo giá {pending['name']}. Báo giá trên Odoo không thay đổi."]
+    if (
+        text.strip().startswith('/')
+        or _SAVED_EDIT_ESCAPE_RE.search(norm_edit)
+        or ('?' in text and not re.search(r'\b(?:sua|chinh|doi|so luong|don gia|bang gia|dieu khoan|het han)\b', norm_edit))
+    ):
+        _pending_store(store, context, None)
+        return None
     named = re.search(r'\bS\d{3,}\b', text, re.I)
     replied_pdf = session.get('reply_to_message_id')
     if not resolved_this_turn and ((named and named.group().upper() != pending['name'].upper())
@@ -427,10 +515,10 @@ async def handle(text, context, session, store, pipeline):
         selected = pl_options[position - 1]
         result = await request(context, 'POST', 'quotations/pdf-edit',
             {'token': pending['token'], 'pricelist_id': selected['id']})
-        if result.get('status') in ('sent', 'saved_pdf_failed'):
+        if result.get('status') in ('sent', 'saved_pdf_failed', 'locked', 'stale'):
             _pending_store(store, context, None)
             return ([f"Đã sửa bảng giá trên báo giá {pending['name']} và gửi PDF mới."]
-                    if result['status'] == 'sent' else [result['message']])
+                    if result['status'] == 'sent' else [result.get('message') or 'Chưa sửa được bảng giá; hãy thử lại trên PDF mới.'])
         return [result.get('message') or 'Chưa sửa được bảng giá; hãy thử lại trên PDF mới.']
     if re.search(r'\b(?:bang gia|pricelist)\b', plain(text)):
         pl_query = re.sub(r'^.*?(?:đổi|sửa|chuyển|chọn|lấy|dùng|doi|sua|chuyen|chon|lay|dung)\s+(?:bảng giá|bang gia|pricelist)?\s*(?:thành|sang|là|thanh|la)?\s*', '', text, flags=re.I).strip()
@@ -440,10 +528,10 @@ async def handle(text, context, session, store, pipeline):
         if len(rows) == 1:
             result = await request(context, 'POST', 'quotations/pdf-edit',
                 {'token': pending['token'], 'pricelist_id': rows[0]['id']})
-            if result.get('status') in ('sent', 'saved_pdf_failed'):
+            if result.get('status') in ('sent', 'saved_pdf_failed', 'locked', 'stale'):
                 _pending_store(store, context, None)
                 return ([f"Đã sửa bảng giá trên báo giá {pending['name']} và gửi PDF mới."]
-                        if result['status'] == 'sent' else [result['message']])
+                        if result['status'] == 'sent' else [result.get('message') or 'Chưa sửa được bảng giá; hãy thử lại trên PDF mới.'])
             return [result.get('message') or 'Chưa sửa được bảng giá; hãy thử lại trên PDF mới.']
         if rows:
             pending['pricelist_options'] = [{'id': row['id'], 'name': row.get('display_name') or row.get('name')} for row in rows]
@@ -460,10 +548,10 @@ async def handle(text, context, session, store, pipeline):
             return [f"Bạn muốn đổi ngày hết hạn của báo giá {pending['name']} sang ngày nào (VD: 31/12/2026)?"]
         result = await request(context, 'POST', 'quotations/pdf-edit',
             {'token': pending['token'], 'validity_date': vdate})
-        if result.get('status') in ('sent', 'saved_pdf_failed'):
+        if result.get('status') in ('sent', 'saved_pdf_failed', 'locked', 'stale'):
             _pending_store(store, context, None)
             return ([f"Đã sửa ngày hết hạn trên báo giá {pending['name']} thành {vdate} và gửi PDF mới."]
-                    if result['status'] == 'sent' else [result['message']])
+                    if result['status'] == 'sent' else [result.get('message') or 'Chưa sửa được ngày hết hạn; hãy thử lại trên PDF mới.'])
         return [result.get('message') or 'Chưa sửa được ngày hết hạn; hãy thử lại trên PDF mới.']
     options = pending.get('term_options') or []
     if options and choice:
@@ -473,10 +561,10 @@ async def handle(text, context, session, store, pipeline):
         selected = options[position - 1]
         result = await request(context, 'POST', 'quotations/pdf-edit',
             {'token': pending['token'], 'payment_term_id': selected['id']})
-        if result.get('status') in ('sent', 'saved_pdf_failed'):
+        if result.get('status') in ('sent', 'saved_pdf_failed', 'locked', 'stale'):
             _pending_store(store, context, None)
             return ([f"Đã sửa điều khoản trên báo giá {pending['name']} và gửi PDF mới."]
-                    if result['status'] == 'sent' else [result['message']])
+                    if result['status'] == 'sent' else [result.get('message') or 'Chưa sửa được điều khoản; hãy thử lại trên PDF mới.'])
         return [result.get('message') or 'Chưa sửa được điều khoản; hãy thử lại trên PDF mới.']
     if options and plain(text) in ('dong y', 'xac nhan', 'ok') and len(options) == 1:
         return await handle('1', context, session, store, pipeline)
@@ -490,10 +578,10 @@ async def handle(text, context, session, store, pipeline):
             if len(rows) == 1 and data.get('exact_match_unique') is True:
                 result = await request(context, 'POST', 'quotations/pdf-edit',
                     {'token': pending['token'], 'payment_term_id': rows[0]['id']})
-                if result.get('status') in ('sent', 'saved_pdf_failed'):
+                if result.get('status') in ('sent', 'saved_pdf_failed', 'locked', 'stale'):
                     _pending_store(store, context, None)
                     return ([f"Đã sửa điều khoản trên báo giá {pending['name']} và gửi PDF mới."]
-                            if result['status'] == 'sent' else [result['message']])
+                            if result['status'] == 'sent' else [result.get('message') or 'Chưa sửa được điều khoản; hãy thử lại trên PDF mới.'])
                 return [result.get('message') or 'Chưa sửa được điều khoản; hãy thử lại trên PDF mới.']
             if rows:
                 pending['term_options'] = [{'id': row['id'], 'name': row.get('name') or row.get('display_name')} for row in rows]
@@ -518,10 +606,18 @@ async def handle(text, context, session, store, pipeline):
         _pending_store(store, context, pending)
         names = ', '.join(_line_name(line) for line in lines)
         return [f"Bạn muốn sửa dòng sản phẩm nào trên báo giá {pending['name']}? Hãy nêu tên sản phẩm: {names}."]
+    send_values = dict(values)
+    if 'quantity_delta' in send_values:
+        delta = float(send_values.pop('quantity_delta'))
+        current_qty = float(target.get('product_uom_qty') or 0)
+        new_qty = current_qty + delta
+        if new_qty <= 0:
+            return [f"Số lượng hiện tại là {current_qty:g}, không thể giảm đi {abs(delta):g}. Hãy nêu số lượng giảm nhỏ hơn hoặc số lượng mới hợp lệ."]
+        send_values['quantity'] = new_qty
     result = await request(context, 'POST', 'quotations/pdf-edit', {'token': pending['token'],
-        'line_id': target['id'], **values})
-    if result.get('status') in ('sent', 'saved_pdf_failed'):
+        'line_id': target['id'], **send_values})
+    if result.get('status') in ('sent', 'saved_pdf_failed', 'locked', 'stale'):
         _pending_store(store, context, None)
         return ([f"Đã sửa báo giá {pending['name']} trên cùng bản ghi và gửi PDF mới."]
-                if result['status'] == 'sent' else [result['message']])
+                if result['status'] == 'sent' else [result.get('message') or 'Chưa sửa được báo giá. Hãy kiểm tra PDF hiện hành hoặc nêu mã báo giá để thử lại.'])
     return [result.get('message') or 'Chưa sửa được báo giá. Hãy kiểm tra PDF hiện hành hoặc nêu mã báo giá để thử lại.']

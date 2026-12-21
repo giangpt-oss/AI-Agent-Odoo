@@ -24,7 +24,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
-from app.domain.gateway_context import GatewayUserContext
+from app.domain.gateway_context import GatewayUserContext, build_gateway_user_context
 from app.domain.intent_schema import DraftPayload, IntentAnalysisResult, IntentType
 from app.main import create_application
 from app.providers.tasks.local import LocalTaskProvider, execute_task_confirmation_atomically
@@ -42,6 +42,7 @@ def recheck_test_env(tmp_path):
     hist_path = data_dir / "conversation_context.db"
 
     settings = Settings(
+        _env_file=None,
         INTEGRATION_MODE="gateway",
         GATEWAY_TO_AGENT_SECRET="gw_to_agent_secret_32_chars_minimum_len",
         AGENT_TO_GATEWAY_SECRET="agent_to_gw_secret_32_chars_minimum_len",
@@ -56,6 +57,7 @@ def recheck_test_env(tmp_path):
     client = TestClient(app)
 
     user_a = {
+        "google_account_id": 11, "google_selection_version": 3, "google_account_email": "a@example.test",
         "user_id": 101,
         "tenant": "https://erp.test.local",
         "database": "db_test",
@@ -354,7 +356,8 @@ async def test_operation_id_consistency_saved_post_get(recheck_test_env):
         action="calendar.create",
         arguments={"summary": "Họp tuần", "start_time": "2026-10-28T09:00:00Z", "end_time": "2026-10-28T10:00:00Z"},
         preview_text="Preview lịch",
-        owner_key="user_101",
+        google_pin={"google_account_id": 11, "google_selection_version": 3},
+        owner_key=build_gateway_user_context(user_a).owner_key,
     )
     saved_op_id = conf_svc.get_confirmation(cid)["operation_id"]
     assert saved_op_id.startswith("op_")
@@ -636,7 +639,8 @@ async def test_update_snapshot_conflict_and_duration():
     """Preview update hiển thị diff; 409 conflict bị chặn; dời lịch giữ đúng duration."""
     executor = UnifiedExecutor()
     ctx = GatewayUserContext(
-        user_id=101, tenant="t", database="d", odoo_uid=1, telegram_user_id=1, telegram_binding_id="b", permissions={"calendar.write"}
+        user_id=101, tenant="t", database="d", odoo_uid=1, telegram_user_id=1, telegram_binding_id="b", permissions={"calendar.write"},
+        google_account_id=11, google_selection_version=3, google_account_email="a@example.test"
     )
 
     # 1. Giả lập dời lịch chỉ có start_time mới

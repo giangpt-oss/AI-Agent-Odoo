@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
-from app.business.purchase_local import parse_price_value, parse_purchase_date
+from app.business.purchase_local import fold_vi, parse_price_value, parse_purchase_date
 from app.services.llm_client import generate_json
 
 logger = logging.getLogger(__name__)
@@ -68,10 +68,53 @@ _QTY_ONLY_RE = re.compile(
 )
 
 
+def _line_reply(text, draft):
+    """Bind explicit line numbers to the exact revision displayed in chat."""
+    clean = text.strip()
+    folded = fold_vi(clean)
+    update = {"action": "update", "expected_revision": draft.get("version"), "expected_draft_id": draft.get("draft_id")}
+    pending = draft.get("pending_lines", [])
+    for index, line in enumerate(pending):
+        if clean in line.get("choices", []):
+            return {**update, "pending_index": index,
+                    "lines": [{"product_query": clean, "quantity": line["quantity"]}]}
+    if not draft.get("business_data", {}).get("lines"):
+        return None
+    edit = re.fullmatch(
+        r"(?:sua|doi)(?: (?:so luong|sl))?(?: dong (?:so )?(\d+))? (?:thanh|sang) (\d+(?:[.,]\d+)?)"
+        r"(?: (?:cai|chiec|bo|hop|thung|con|may|kg|g|lit|met|m|cay|cuon|tui|goi|chai|lon|bich|tam|don vi|sp))?"
+        r"(?: (?:nhe|nha|di|a))?[.!]*",
+        folded,
+    )
+    remove = re.fullmatch(r"xoa dong (?:so )?(\d+)", folded)
+    if edit or remove:
+        if edit:
+            update.update(line_operation="edit", revise_quantity=float(edit[2].replace(",", ".")))
+        else:
+            update["line_operation"] = "remove"
+        number = (edit or remove)[1]
+        if number:
+            update["line_number"] = int(number)
+        return update
+    add = re.fullmatch(r"(thêm|them|thay (?:thế |the )?(?:toàn bộ|toan bo|tất cả|tat ca) (?:bằng|bang))\s+(.+)", clean, re.I)
+    if add:
+        parts = re.split(r"\s+(?:và|va)\s+|;\s*", add[2], flags=re.I)
+        lines = []
+        for part in parts:
+            item = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s+(?:cái\s+)?(.+)", part, re.I)
+            if not item:
+                return None
+            lines.append({"quantity": float(item[1].replace(",", ".")), "product_query": item[2]})
+        return {**update, "line_operation": "append" if folded.startswith("them ") else "replace_all", "lines": lines}
+    return None
+
+
 def try_pair_pending_product(text: str, active_draft: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     """Zero-LLM fast-path: pair a standalone quantity reply ('5', '5 cái') with saved pending_product_query."""
     if not active_draft:
         return None
+    if reply := _line_reply(text or "", active_draft):
+        return reply
     pending_prod = str(active_draft.get("pending_product_query") or "").strip()
     if not pending_prod:
         return None

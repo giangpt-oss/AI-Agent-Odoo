@@ -211,6 +211,14 @@ async def edit_quote(params: dict, context) -> list[str]:
         return ["Chưa có nháp báo giá. Bạn muốn lập báo giá cho khách hàng nào?"]
     if action == "cancel":
         if current and current.get("draft_type") == "quotation":
+            pending = confirmation_service.list_pending_confirmations(
+                user_id=context.user_id,
+                chat_id=context.chat_id,
+                telegram_binding_id=context.telegram_binding_id or "default",
+                owner_key=context.owner_key,
+            )
+            if any(p.get("draft_id") == current.get("draft_id") for p in pending):
+                return ["Báo giá đang có bản xem trước chờ xác nhận. Vui lòng bấm nút Huỷ tạo báo giá trực tiếp trên bản xem trước để hủy yêu cầu."]
             confirmation_service.cancel_pending_draft_confirmations(user_id=context.user_id,
                 chat_id=context.chat_id, telegram_binding_id=context.telegram_binding_id or "default", draft_id=current["draft_id"])
             store.clear_active_draft(context.tenant, context.user_id, context.chat_id,
@@ -406,17 +414,12 @@ async def resume_quote(context, draft, confirmation):
         return None
     if corrections['missing_fields']:
         return [missing_prompt(corrections)]
-    from app.domain.intent_schema import IntentAnalysisResult, IntentType
-    from app.services.unified_executor import unified_executor
-
     draft, sale_error = await resolve_quote_salesperson(context, draft)
     if sale_error:
         return [sale_error]
-    cid, _ = quote_confirmation(context, draft)
-    return await unified_executor.execute(
-        IntentAnalysisResult(intent_type=IntentType.ACTION_CONFIRM, confirmation_id=cid),
-        context, context.chat_id, context.telegram_user_id, session(context), time.time() + 14, {},
-    )
+    # Changed arguments require a new decision even when Odoo only asked for missing fields.
+    _, preview = quote_confirmation(context, draft)
+    return [preview]
 
 
 async def prepare(context, status_only=False) -> list[str]:

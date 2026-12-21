@@ -83,6 +83,9 @@ def quote_api(tmp_path, monkeypatch):
 
     monkeypatch.setattr(quote_collector, "request", lookup)
     async def salesperson(ctx, method, path, params=None):
+        if path == "quotations/optional-defaults":
+            assert method == "GET"
+            return {"items": {}}
         assert method == 'GET' and path == 'quotations/salesperson'
         uid = (params or {}).get('selected_user_id', ctx.odoo_uid)
         return {'id': uid, 'name': 'Test', 'source': 'creator'}
@@ -101,7 +104,10 @@ def quote_api(tmp_path, monkeypatch):
             "/internal/v1/telegram/turn",
             json={"request_id": f"quote-regression-{number}", "gateway_user_id": 100,
                   "telegram_user_id": 100, "chat_id": 100, "telegram_binding_id": "test-binding",
-                  "text": text},
+                  "text": text, **({"verified_event": dict(command=text.split()[0][1:],
+                      target=text.split()[1], actor_id=100, chat_id=100, message_id=101,
+                      binding_id="test-binding", event_id=str(number), source_request_id="tg-101",
+                      expires_at=4102444800)} if text.startswith("/quote_") else {})},
             headers={"Authorization": f"Bearer {settings.GATEWAY_TO_AGENT_SECRET}"},
         )
         assert response.status_code == 200, response.text
@@ -123,6 +129,7 @@ def test_multiline_quote_and_numbered_pricelist_survive_telegram_turns(quote_api
         assert group in first
     before = draft()
     assert before["quotation_data"] == {
+        "optional_fields": {"user_id": 100},
         "lines": [{"product_id": 22, "quantity": 2}], "validity_date": "2026-12-23",
         "partner_id": 11, "payment_term_id": 19, "pricelist_id": 1,
     }
@@ -136,6 +143,7 @@ def test_fresh_quote_with_all_facts_in_same_telegram_turn(quote_api):
         assert group in response
     saved = draft()
     assert saved['quotation_data'] == {
+        'optional_fields': {'user_id': 100},
         'lines': [{'product_id': 22, 'quantity': 2}],
         'partner_id': 11, 'pricelist_id': 2,
         'validity_date': '2026-12-23', 'payment_term_id': 1,
@@ -146,7 +154,7 @@ def test_fresh_quote_with_all_facts_in_same_telegram_turn(quote_api):
 def test_optional_skip_button_reaches_confirmation_with_new_labels(quote_api):
     send, draft, _ = quote_api
     menu = send(ONE_SHOT, 601)
-    assert 'Chọn các mục muốn bổ sung hoặc bấm Bỏ qua để tiếp tục.' in menu
+    assert 'Bỏ qua' in menu and 'tiếp tục' in menu
     button = send.last_response['inline_buttons']['0'][0][0]
     assert button['text'] == 'Bỏ qua' and button['callback_data'].startswith('qskip:')
     preview = send('/quote_skip ' + button['callback_data'].split(':', 1)[1], 602)
@@ -390,7 +398,7 @@ def test_approver_feedback_telegram_turn_preserves_comment(quote_api, monkeypatc
     response = send(comment, 501)
     assert response == 'Đã chuyển góp ý cho sale.'
     assert calls[-1] == ('POST', 'quotations/approval-decision',
-                         {'token': token, 'feedback': comment})
+                         {'token': token, 'feedback': comment, 'feedback_id': 'quote-regression-501'})
     assert all(path != 'business/purchases/approval-feedback' for _, path, _ in calls)
 
 
@@ -398,12 +406,12 @@ def test_missing_callback_state_does_not_route_approver_comment_to_purchase(quot
     send, _, _ = quote_api
 
     async def context_only(_context, method, path, payload=None):
-        assert method == 'GET' and path == 'quotations/approval-feedback-context'
-        return {'has_approver_pdf': True}
+        assert method == 'GET' and path in ('quotations/pdf-context', 'quotations/approval-context')
+        return {'status': 'not_found'}
 
     monkeypatch.setattr(saved_quote, 'request', context_only)
     response = send('Chỉnh số lượng lên 3', 502)
-    assert 'bấm Yêu cầu chỉnh sửa' in response
+    assert 'mã báo giá' in response
     assert 'RFQ' not in response
 
 

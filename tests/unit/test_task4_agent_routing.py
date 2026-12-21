@@ -20,6 +20,7 @@ def agent_client():
 
     # Mock user identity với đầy đủ quyền
     mock_identity = {
+        "google_account_id": 11, "google_selection_version": 3, "google_account_email": "a@example.test",
         "status": "OK",
         "contract_version": "v2",
         "user_id": 10,
@@ -127,11 +128,16 @@ def test_gmail_send_not_intercepted_by_keyword_reading(agent_client):
     assert "Lịch Google" not in msg
 
 
-def test_calendar_update_confirmation_execution(agent_client):
+def test_calendar_update_confirmation_execution(agent_client, monkeypatch, tmp_path):
     """Xác nhận /confirm mã cho calendar.update phải gọi action gateway và trả về kết quả thành công."""
     import re
     headers = {"Authorization": "Bearer test_gw_secret_32_chars_long_12345"}
 
+    from app.services.confirmation_service import ConfirmationPreview
+    from app.services.turn_ledger import TurnLedger, decode_messages
+
+    ledger = TurnLedger(tmp_path / "calendar-turns.db")
+    monkeypatch.setattr("app.api.v1.internal.turn_ledger", ledger)
     # 1. Tạo preview
     resp_preview = agent_client.post(
         "/internal/v1/telegram/turn",
@@ -147,6 +153,11 @@ def test_calendar_update_confirmation_execution(agent_client):
     assert resp_preview.status_code == 200
     conf_id = resp_preview.json()["confirmation_buttons"]["0"]
     assert conf_id and conf_id.startswith("c_")
+
+    source = ledger.get_turn_record("req_cal_update_prev")
+    assert source["status"] == "completed"
+    preview = decode_messages(source["messages_json"])[0]
+    assert isinstance(preview, ConfirmationPreview) and preview.confirmation_id == conf_id
 
     # 2. Mock execute_action thành công
     mock_exec_res = {
@@ -167,6 +178,10 @@ def test_calendar_update_confirmation_execution(agent_client):
                 "telegram_user_id": 1234,
                 "chat_id": 1234,
                 "text": f"/confirm {conf_id}",
+                "verified_event": {"command": "confirm", "target": conf_id, "actor_id": 1234,
+                                   "chat_id": 1234, "message_id": 1, "event_id": "cb_cal",
+                                   "source_request_id": "req_cal_update_prev", "binding_id": "bind_10",
+                                   "expires_at": 4102444800},
             },
             headers=headers,
         )

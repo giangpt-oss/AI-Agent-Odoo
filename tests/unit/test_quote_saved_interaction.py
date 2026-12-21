@@ -630,3 +630,130 @@ async def test_quote_grant_timeout_returns_inline_retry_button(monkeypatch):
     assert len(reply) == 1
     assert isinstance(reply[0], InlineButtonsMessage)
     assert reply[0].inline_keyboard == [[{'text': 'Kiểm tra & hoàn tất duyệt', 'callback_data': f'qgrant:{token}'}]]
+
+
+@pytest.mark.asyncio
+async def test_relative_quantity_reduction_works_with_completed_quote_draft_and_dual_role(monkeypatch):
+    from app.business import workflow as wf
+
+    sale_token = '1' * 24
+    approver_token = '2' * 24
+    context = SimpleNamespace(tenant='fixture', user_id=2, chat_id=8,
+        telegram_binding_id='b-dual', database='db')
+    store = Store()
+    completed_draft = {'draft_type': 'quotation', 'draft_id': 'quote_done_189', 'version': 5}
+    monkeypatch.setattr(wf, 'latest_quote_confirmation', lambda _ctx, _d: {'status': 'completed'})
+
+    calls = []
+
+    async def gateway(_context, method, path, payload):
+        calls.append((method, path, payload))
+        if path == 'quotations/pdf-context':
+            return {
+                'status': 'OK',
+                'token': sale_token,
+                'order_id': 188,
+                'name': 'S00189',
+                'version': 'v1',
+                'lines': [{'id': 901, 'product_id': [619, 'Dụng cụ tập cơ bàn'], 'product_uom_qty': 8.0}],
+            }
+        if path == 'quotations/approval-context':
+            return {
+                'status': 'OK',
+                'token': approver_token,
+                'order_id': 188,
+                'name': 'S00189',
+                'version': 'v1',
+            }
+        if path == 'quotations/pdf-edit':
+            return {'status': 'sent', 'order_id': 188, 'name': 'S00189'}
+        return {'status': 'OK'}
+
+    monkeypatch.setattr(saved, 'request', gateway)
+
+    # 1. Completed quotation draft in session MUST NOT block saved-quote edit/feedback!
+    res = await saved.handle('Giảm số lượng đi 2', context, {'active_draft': completed_draft}, store, None)
+    assert res is not None
+    assert 'góp ý' in res[0].lower() and 'sửa' in res[0].lower()
+    assert store.pending['kind'] == 'quote_role_select'
+
+    # 2. Choosing 'sửa' computes relative 8 - 2 = 6 and sends quantity=6.0 to pdf-edit!
+    edited = await saved.handle('sửa', context, {'active_draft': completed_draft, 'pending_clarification': store.pending}, store, None)
+    assert 'S00189' in edited[0] and 'PDF mới' in edited[0]
+    assert ('POST', 'quotations/pdf-edit', {'token': sale_token, 'line_id': 901, 'quantity': 6.0}) in calls
+
+
+@pytest.mark.asyncio
+async def test_relative_and_absolute_quantity_edits_on_saved_quote(monkeypatch):
+    token = '3' * 24
+    context = SimpleNamespace(tenant='fixture', user_id=2, chat_id=8,
+        telegram_binding_id='b-sale', database='db')
+    base_pending = {
+        'kind': 'saved_quote_edit',
+        'name': 'S00189',
+        'token': token,
+        'order_id': 188,
+        'version': 'v1',
+        'lines': [{'id': 901, 'product_id': [619, 'Dụng cụ tập cơ bàn'], 'product_uom_qty': 8.0}],
+    }
+    sent = []
+
+    async def gateway(_context, _method, path, payload):
+        sent.append((path, payload))
+        return {'status': 'sent'}
+
+    monkeypatch.setattr(saved, 'request', gateway)
+
+    # Relative decrease: 8 - 2 = 6
+    await saved.handle('Giảm số lượng đi 2', context, {'pending_clarification': dict(base_pending)}, Store(), None)
+    assert sent[-1] == ('quotations/pdf-edit', {'token': token, 'line_id': 901, 'quantity': 6.0})
+
+    # Relative increase: 8 + 3 = 11
+    await saved.handle('Tăng số lượng thêm 3', context, {'pending_clarification': dict(base_pending)}, Store(), None)
+    assert sent[-1] == ('quotations/pdf-edit', {'token': token, 'line_id': 901, 'quantity': 11.0})
+
+    # Absolute decrease: set to 2
+    await saved.handle('Giảm số lượng xuống 2', context, {'pending_clarification': dict(base_pending)}, Store(), None)
+    assert sent[-1] == ('quotations/pdf-edit', {'token': token, 'line_id': 901, 'quantity': 2.0})
+
+    # Guard against <= 0 result
+    err = await saved.handle('Giảm số lượng đi 10', context, {'pending_clarification': dict(base_pending)}, Store(), None)
+    assert 'không thể giảm đi 10' in err[0]
+
+
+@pytest.mark.asyncio
+async def test_saved_quote_edit_exits_on_locked_cancel_and_new_quote(monkeypatch):
+    token = '4' * 24
+    context = SimpleNamespace(tenant='fixture', user_id=2, chat_id=8,
+        telegram_binding_id='b-sale', database='db')
+    base_pending = {
+        'kind': 'saved_quote_edit',
+        'name': 'S00189',
+        'token': token,
+        'order_id': 188,
+        'version': 'v1',
+        'lines': [{'id': 901, 'product_id': [619, 'Dụng cụ tập cơ bàn'], 'product_uom_qty': 8.0}],
+    }
+
+    # 1. Locked response from Gateway must clear pending so user is never trapped!
+    store = Store()
+    store.pending = dict(base_pending)
+    monkeypatch.setattr(saved, 'request', AsyncMock(return_value={
+        'status': 'locked',
+        'message': 'Báo giá S00189 đang chờ duyệt hoặc đã được duyệt nội bộ nên không thể sửa trực tiếp.',
+    }))
+    locked_reply = await saved.handle('Giảm số lượng xuống 2', context, {'pending_clarification': store.pending}, store, None)
+    assert 'không thể sửa trực tiếp' in locked_reply[0]
+    assert store.pending is None
+
+    # 2. Saying "tạo báo giá mới" while inside saved_quote_edit clears pending and returns None to start new quote
+    store.pending = dict(base_pending)
+    new_q = await saved.handle('tạo báo giá mới', context, {'pending_clarification': store.pending}, store, None)
+    assert new_q is None
+    assert store.pending is None
+
+    # 3. Saying "hủy báo giá" / "hủy" exits saved_quote_edit cleanly
+    store.pending = dict(base_pending)
+    cancel_q = await saved.handle('hủy báo giá', context, {'pending_clarification': store.pending}, store, None)
+    assert 'Đã thoát chế độ chỉnh sửa' in cancel_q[0]
+    assert store.pending is None

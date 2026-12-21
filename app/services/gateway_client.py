@@ -323,6 +323,8 @@ class GatewayClient:
         action: str,
         arguments: dict[str, Any],
         timeout: float = 12.0,
+        google_account_id: int | None = None,
+        google_selection_version: int | None = None,
     ) -> dict[str, Any]:
         """Thực thi action ngoại vi qua Gateway với đối soát binding_id và dynamic timeout."""
         url = f"{self.base_url}/internal/v1/users/{user_id}/actions"
@@ -334,6 +336,8 @@ class GatewayClient:
             "action": action,
             "arguments": arguments,
         }
+        if action.startswith(("gmail.", "calendar.", "workspace.")):
+            payload.update(google_account_id=google_account_id, google_selection_version=google_selection_version)
         try:
             async with self._client(timeout) as client:
                 resp = await client.post(url, json=payload, headers=self._headers())

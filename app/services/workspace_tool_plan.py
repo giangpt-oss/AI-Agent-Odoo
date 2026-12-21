@@ -112,17 +112,37 @@ def select_tools(
         matched |= {str(d).casefold() for d in domains if d}
     words = set(re.findall(r"\w+", combined))
 
+    def _tool_matches_domain(tool_name: str, dom: str) -> bool:
+        parts = set(tool_name.split("."))
+        if dom in parts:
+            return True
+        if dom == "purchases":
+            return tool_name in {
+                "business.lookup", "business.draft", "business.preview",
+                "business.purchase_flow", "business.purchase_create", "business.purchase_update",
+            }
+        if dom == "stock":
+            return tool_name in {
+                "business.lookup", "business.draft", "business.preview",
+                "business.stock_flow", "business.stock_create",
+            }
+        if dom == "quotation":
+            return tool_name in {
+                "sales.quotation.collect", "sales.quotation.draft",
+                "business.quotation_chatter", "business.quotation_flow",
+                "business.draft", "business.preview", "business.lookup",
+            }
+        if dom == "business":
+            return tool_name in {
+                "business.draft", "business.preview", "business.lookup",
+                "business.capabilities", "business.quotation_chatter", "business.quotation_flow",
+            }
+        return False
+
     def priority(tool):
         parts = set(tool.name.split("."))
-        purchase_tool = "purchases" in matched and tool.name in {
-            "business.lookup", "business.draft", "business.preview",
-            "business.purchase_flow", "business.purchase_create", "business.purchase_update",
-        }
-        stock_tool = "stock" in matched and tool.name in {
-            "business.lookup", "business.draft", "business.preview",
-            "business.stock_flow", "business.stock_create",
-        }
-        return (purchase_tool or stock_tool or bool(matched & parts), len(words & parts), tool.name == "knowledge.query")
+        dom_hit = any(_tool_matches_domain(tool.name, d) for d in matched)
+        return (dom_hit, len(words & parts), tool.name == "knowledge.query")
 
     ordered = sorted(tools, key=priority, reverse=True)
     limit = 12 if expanded or len(matched) >= 3 else 6
@@ -137,7 +157,7 @@ def select_tools(
             for tool in ordered:
                 if tool.name in picked_names:
                     continue
-                if dom in tool.name.split("."):
+                if _tool_matches_domain(tool.name, dom):
                     picked.append(tool)
                     picked_names.add(tool.name)
                     dom_count += 1

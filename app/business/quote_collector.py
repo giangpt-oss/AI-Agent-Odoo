@@ -14,10 +14,13 @@ from app.business.workflow import (
 
 
 def pricelist_name_key(value):
-    """Compare Odoo display names without translating distinct price lists."""
-    name = unicodedata.normalize('NFKC', str(value or ''))
-    name = re.sub(r'\s*\(\s*[A-Za-z]{3}\s*\)\s*$', '', name)
-    return ' '.join(name.casefold().split())
+    """Compare Odoo display names accent-/case-/prefix-insensitively without conflating distinct lists."""
+    name = unicodedata.normalize('NFD', str(value or '').casefold().replace('đ', 'd'))
+    name = ''.join(ch for ch in name if unicodedata.category(ch) != 'Mn')
+    name = re.sub(r'\s*\(\s*[a-z]{3}\s*\)\s*$', '', name)
+    name = re.sub(r'^(?:bang\s*gia|bg|gia)(?:\s+(?:cho|ap\s+dung))?\s+', '', name.strip())
+    name = re.sub(r'\bkhach\s+hang\b', 'kh', name)
+    return ' '.join(re.sub(r'[^\w]+', ' ', name).split())
 
 
 def state_prompt(draft):
@@ -250,22 +253,26 @@ async def lookup_reference(context, kind, query, payload):
                 alt_data = await request(context, 'GET', 'quotations/lookup', dict(params, query=alt_alias))
                 if alt_data.get('items'):
                     data = alt_data
-    elif kind == 'payment_terms' and data.get('items') == []:
+    elif kind == 'payment_terms' and not data.get('exact_match_unique'):
         from app.business.quote_fallback import plain
-        q_norm = plain(query).strip()
+        q_norm = re.sub(r'\s+', ' ', plain(query)).strip()
         fallbacks = []
-        if any(k in q_norm for k in ('ngay', 'lap tuc', 'immediate')) and not re.search(r'\d', q_norm):
-            fallbacks = ['Thanh toán ngay', 'Immediate Payment', 'ngay']
-        elif m_days := re.search(r'(\d+)\s*ngay', q_norm):
-            days = m_days.group(1)
-            fallbacks = [f'{days} ngày', f'{days} Days', days]
+        if any(k in q_norm for k in ('ngay lap tuc', 'thanh toan ngay', 'tt ngay', 'immediate')) and not re.search(r'\d|%', q_norm):
+            fallbacks = ['Thanh toán ngay', 'Immediate Payment']
+        elif m_days := re.search(r'(\d+)\s*(?:ngay|days?|d)\b', q_norm):
+            if '%' not in q_norm and not any(w in q_norm for w in ('giam', 'cuoi thang', 'vao ngay', 'con lai')):
+                days = m_days.group(1)
+                fallbacks = [f'{days} ngày', f'{days} Days']
+        elif any(k in q_norm for k in ('cuoi thang sau', 'cuoi thang ke tiep', 'cuoi thang toi')) and not re.search(r'\d', q_norm):
+            fallbacks = ['Cuối tháng kế tiếp', 'End of Following Month']
         for fb in fallbacks:
             if fb.casefold() == query.strip().casefold():
                 continue
             alt = await request(context, 'GET', 'quotations/lookup', dict(params, query=fb))
-            if alt.get('items'):
+            if alt.get('exact_match_unique') or (alt.get('items') and not data.get('items')):
                 data = alt
-                break
+                if alt.get('exact_match_unique'):
+                    break
     return data
 
 
@@ -579,8 +586,13 @@ async def _collect(params, context):
             return ['Nháp đã thay đổi trong lúc tra cứu. Vui lòng xem lại.']
         if draft['quotation_hints'].get('selection'):
             label = 'khách hàng' if kind == 'partners' else 'bảng giá' if kind == 'pricelists' else 'điều khoản thanh toán' if kind == 'payment_terms' else f'sản phẩm dòng {index}'
-            options = '\n'.join(f"{number}. {row.get('name') or row.get('display_name')} (ID {row['id']})" for number, row in enumerate(choices, 1))
-            return [f'Bạn muốn chọn {label} nào trong Odoo? Trả lời bằng số thứ tự của danh sách này.\n{options}']
+            options = '\n'.join(f"{number}. {row.get('display_name') or row.get('name')} (ID {row['id']})" for number, row in enumerate(choices, 1))
+            more_hint = ''
+            if data.get('has_more'):
+                total = data.get('total_candidates')
+                total_str = f'trong {total}+ kết quả khớp' if isinstance(total, int) and total > len(choices) else 'phù hợp nhất'
+                more_hint = f'\n(Đang hiển thị {len(choices)} {label} phù hợp nhất {total_str}. Nếu chưa có đúng mục bạn cần, hãy nhập thêm tên/tỉnh/mã cụ thể hơn để lọc tiếp.)'
+            return [f'Bạn muốn chọn {label} nào trong Odoo? Trả lời bằng số thứ tự của danh sách này.\n{options}{more_hint}']
     if not saved['quotation_data'].get('pricelist_id') and saved['quotation_data'].get('partner_id') and saved['quotation_data'].get('lines') and all(line.get('product_id') for line in saved['quotation_data']['lines']):
         return [await ask_pricelist(context, saved)]
     if saved != previous:

@@ -12,6 +12,7 @@ from app.business.purchase_local import (
     is_cancel_draft_phrase,
     parse_price_value,
     parse_purchase_date,
+    parse_vi_ordinal_target,
     payment_term_candidates,
 )
 from app.business.workflow import session
@@ -88,6 +89,7 @@ def _save_draft(
 ) -> dict[str, Any] | None:
     action_name = business_action or old_draft.get("business_action") or "business.purchases.create"
     draft = {
+        **{key: old_draft[key] for key in ('line_ids', 'line_requests', 'pending_lines', 'pending_product_query') if key in old_draft},
         "draft_type": "business",
         "business_action": action_name,
         "business_data": payload,
@@ -268,7 +270,7 @@ async def handle_reply(text: str, context) -> list[Any]:
             values[field] = clean
             payload["values"] = values
         elif kind == "datetime":
-            parsed = parse_purchase_date(clean)
+            parsed = parse_purchase_date(clean, context.timezone)
             if not parsed:
                 return [f"{label} chưa đúng định dạng. Vui lòng nhập DD/MM/YYYY (vd: 30/12/2026) hoặc nhập “Bỏ qua”."]
             if field == "date_planned":
@@ -296,10 +298,31 @@ async def handle_reply(text: str, context) -> list[Any]:
                 payload["lines"] = lines
             else:
                 chosen: dict[str, Any] | None = None
-                if re.fullmatch(r"\d+", clean):
+                ordinal_sel = parse_vi_ordinal_target(clean)
+                if ordinal_sel is not None:
+                    if ordinal_sel.target_kind in ("supplier", "product"):
+                        return [
+                            f"Hiện đang chọn mục «{label}», không phải danh sách nhà cung cấp hoặc sản phẩm. "
+                            "Nháp đơn mua vẫn được giữ nguyên; vui lòng chọn đúng mục trong danh sách hoặc nhập “Bỏ qua”."
+                        ]
+                    ordinal_idx = ordinal_sel.index
+                    if cached_options:
+                        if 1 <= ordinal_idx <= len(cached_options):
+                            chosen = cached_options[ordinal_idx - 1]
+                        else:
+                            return [
+                                f"Danh sách chỉ có {len(cached_options)} mục, không có mục thứ {ordinal_idx}. "
+                                "Nháp đơn mua vẫn được giữ nguyên; vui lòng chọn đúng mục trong danh sách hoặc nhập “Bỏ qua”."
+                            ]
+                elif re.fullmatch(r"\d+", clean):
                     idx = int(clean)
                     if 1 <= idx <= len(cached_options):
                         chosen = cached_options[idx - 1]
+                    elif cached_options:
+                        return [
+                            f"Danh sách chỉ có {len(cached_options)} mục, không có mục số {idx}. "
+                            "Nháp đơn mua vẫn được giữ nguyên; vui lòng chọn đúng mục trong danh sách hoặc nhập “Bỏ qua”."
+                        ]
                 if not chosen:
                     exact = [o for o in cached_options if fold_vi(o["label"]) == folded]
                     if len(exact) == 1:

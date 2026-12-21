@@ -381,5 +381,6 @@ def test_group5_deadline_timeout_classification():
     """Kiểm tra mã lỗi TURN_TIMEOUT trả đúng format thân thiện."""
     from app.services.error_handler import get_user_friendly_error
     msg = get_user_friendly_error(ErrorCode.TURN_TIMEOUT)
-    assert "18 giây" in msg
+    assert "18 giây" not in msg
+    assert "thời gian cho phép" in msg and "đối soát" in msg
     assert "⏱️" in msg

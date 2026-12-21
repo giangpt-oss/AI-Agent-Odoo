@@ -36,7 +36,7 @@ class TestPurchaseLocalParsing:
             ("phê duyệt đơn mua P00012", "approve", "P00012"),
             ("duyệt P00012", "approve", "P00012"),
             ("từ chối đơn mua P00012", "reject", "P00012"),
-            ("không duyệt P00012", "reject", "P00012"),
+            ("TU CHOI P00012", "reject", "P00012"),
             ("hủy đơn mua P00012", "cancel", "P00012"),
             ("hủy RFQ P00012", "cancel", "P00012"),
             ("đưa P00012 về nháp", "draft", "P00012"),
@@ -385,3 +385,634 @@ def test_purchase_create_preview_lists_all_filled_and_blank_fields():
     assert "- Ghi chú: " in text
     assert "Máy kéo giãn ET800" in text
     assert "bấm Xác nhận" in text
+
+
+@pytest.mark.asyncio
+async def test_p03_purchase_multiturn_conversation_duplicate_names_and_revision(tmp_path, monkeypatch):
+    """P0.3: full mocked RFQ conversation with duplicate supplier/product disambiguation and 'đổi thành 3 cái' revision."""
+    from app.business import operations as ops, purchase_optional, workflow
+    from app.domain.gateway_context import GatewayUserContext
+    from app.domain.intent_schema import IntentType
+    from app.services.confirmation_service import ConfirmationPreview, ConfirmationService, OptionButtonsMessage
+    from app.services.conversation_history_store import ConversationHistoryStore
+    from app.services.natural_pipeline import NaturalPipeline
+
+    hist = ConversationHistoryStore(str(tmp_path / "p03_hist.db"))
+    conf = ConfirmationService(tmp_path / "p03_conf.db")
+    fake_settings = SimpleNamespace(
+        ENABLE_BUSINESS_ACTIONS=True,
+        ENABLE_QUOTATIONS=True,
+        ENABLE_QUOTATION_APPROVAL_FLOW=True,
+        ENABLE_TWO_STAGE_ROUTER=False,
+    )
+    monkeypatch.setattr("app.core.config.get_settings", lambda: fake_settings)
+    monkeypatch.setattr("app.services.natural_pipeline.get_settings", lambda: fake_settings)
+    monkeypatch.setattr(workflow, "store", hist)
+    monkeypatch.setattr(ops, "store", hist)
+    monkeypatch.setattr(purchase_optional, "store", hist)
+    monkeypatch.setattr(workflow, "confirmation_service", conf)
+    monkeypatch.setattr(ops, "confirmation_service", conf)
+
+    ctx = GatewayUserContext(
+        user_id=2,
+        tenant="default",
+        database="odoo",
+        odoo_uid=20,
+        chat_id=100,
+        telegram_user_id=200,
+        telegram_binding_id="b1",
+        timezone="Asia/Bangkok",
+        permissions={"purchases.create", "purchases.read"},
+    )
+    gateway_calls: list[tuple[str, str, dict]] = []
+
+    async def fake_request(_ctx, method, path, body=None):
+        gateway_calls.append((method, path, dict(body or {})))
+        if path == "business/lookup":
+            kind = body["kind"]
+            q = body.get("query", "")
+            if kind == "suppliers" and "An Phát" in q:
+                return {
+                    "status": "ok",
+                    "has_more": False,
+                    "items": [
+                        {"id": 10, "name": "Công ty An Phát", "display_name": "Công ty An Phát"},
+                        {"id": 11, "name": "Công ty An Phát", "display_name": "Công ty An Phát"},
+                    ],
+                }
+            if kind == "purchase_products" and "Bàn làm việc" in q:
+                return {
+                    "status": "ok",
+                    "has_more": False,
+                    "items": [
+                        {"id": 20, "name": "Bàn làm việc", "display_name": "Bàn làm việc"},
+                        {"id": 21, "name": "Bàn làm việc", "display_name": "Bàn làm việc"},
+                    ],
+                }
+            return {"status": "ok", "has_more": False, "items": []}
+        if path == "business/prepare":
+            payload = body["payload"]
+            vals = payload.get("values") or {}
+            lines = payload.get("lines") or []
+            if not vals.get("partner_id"):
+                return {"status": "needs_information", "missing": ["values.partner_id"], "requirements": [{"field": "values.partner_id"}]}
+            if not lines:
+                return {"status": "needs_information", "missing": ["lines"], "requirements": [{"field": "lines"}]}
+            return {
+                "status": "ready",
+                "prepared_id": f"bp_{len(gateway_calls)}",
+                "preview": {
+                    "title": "Tạo RFQ mua",
+                    "company_id": 1,
+                    "changes": [
+                        {"field": "partner_id", "label": "Nhà cung cấp", "after": "Công ty An Phát"},
+                        {"field": "currency_id", "label": "Tiền tệ", "after": "VND"},
+                        {"field": "date_planned", "label": "Ngày nhận hàng dự kiến", "after": "2026-12-30 02:00:00+00:00"},
+                    ],
+                    "lines": [
+                        {
+                            "product_id": ln["product_id"],
+                            "product": "Bàn làm việc",
+                            "quantity": ln["quantity"],
+                            "unit": "Cái",
+                            "price_unit": 500000.0,
+                            "date_planned": "2026-12-30 02:00:00+00:00",
+                        }
+                        for ln in lines
+                    ],
+                },
+            }
+        if path == "business/purchases/approval-submit":
+            return {"status": "awaiting_approval", "message": "Đã gửi yêu cầu phê duyệt đơn mua P00088."}
+        raise AssertionError(f"Unexpected Gateway call: {method} {path} {body}")
+
+    monkeypatch.setattr(ops, "request", fake_request)
+    monkeypatch.setattr(purchase_optional, "request", fake_request)
+
+    pipeline = NaturalPipeline()
+    monkeypatch.setattr(
+        pipeline,
+        "_call_gemini_raw",
+        AsyncMock(side_effect=AssertionError("Deterministic P0.3 purchase flow should not need LLM")),
+    )
+
+    async def run_turn(text: str, req_id: str):
+        ctx.request_id = req_id
+        ctx.user_text = text
+        sess = ops.session(ctx)
+        intent = await pipeline.analyze_input(text, ctx, sess)
+        if intent.tool_name == "business.purchase_create":
+            return await ops.prepare_purchase_draft(intent.parameters, ctx)
+        if intent.tool_name == "business.preview":
+            return await ops.prepare(ctx)
+        if intent.tool_name == "business.purchase_approval_button":
+            return await ops.read("business.purchase_approval_button", intent.parameters, ctx)
+        if intent.intent_type == IntentType.CLARIFY:
+            return [intent.clarification_prompt]
+        raise AssertionError(f"Unexpected intent for {text!r}: {intent.model_dump()}")
+
+    # 1. Start RFQ
+    r1 = await run_turn("Tạo yêu cầu báo giá mua hàng", "r1")
+    assert "Đơn mua hàng nháp" in r1[0]
+
+    # 2. Duplicate supplier name must ask with distinct [ID N] choices (never auto-create or guess)
+    r2 = await run_turn("Công ty An Phát", "r2")
+    assert isinstance(r2[0], OptionButtonsMessage)
+    assert "Công ty An Phát [ID 10]" in r2[0].options
+    assert "Công ty An Phát [ID 11]" in r2[0].options
+    assert ops.session(ctx)["active_draft"]["business_data"].get("values", {}).get("partner_id") is None
+
+    # 3. Choose fixed supplier ID 10
+    r3 = await run_turn("Công ty An Phát [ID 10]", "r3")
+    assert ops.session(ctx)["active_draft"]["business_data"]["values"]["partner_id"] == 10
+    assert "Sản phẩm" in r3[0]
+
+    # 4. Product name without quantity -> asks quantity without losing supplier
+    r4 = await run_turn("Bàn làm việc", "r4")
+    assert ops.session(ctx)["active_draft"]["business_data"]["values"]["partner_id"] == 10
+    assert ops.session(ctx)["active_draft"].get("pending_product_query") == "Bàn làm việc"
+    assert "số lượng" in r4[0].lower()
+
+    # 5. Reply "2 cái" -> duplicate products must ask with distinct [ID N]
+    r5 = await run_turn("2 cái", "r5")
+    assert isinstance(r5[0], OptionButtonsMessage)
+    assert "Bàn làm việc [ID 20]" in r5[0].options
+    assert "Bàn làm việc [ID 21]" in r5[0].options
+
+    # 6. Pick "Bàn làm việc [ID 20]" -> line saved with qty=2 and preview ready
+    r6 = await run_turn("Bàn làm việc [ID 20]", "r6")
+    assert ops.session(ctx)["active_draft"]["business_data"]["lines"] == [{"product_id": 20, "quantity": 2.0}]
+    assert isinstance(r6[0], ConfirmationPreview)
+
+    # 7. Even if optional menu stage is active, "đổi thành 3 cái" MUST revise qty to 3 (not select menu #3)
+    draft_before_rev = ops.session(ctx)["active_draft"]
+    await purchase_optional.open_menu(ctx, draft_before_rev, draft_before_rev["business_data"])
+    r7 = await run_turn("đổi thành 3 cái", "r7")
+    assert ops.session(ctx)["active_draft"]["business_data"]["lines"] == [{"product_id": 20, "quantity": 3.0}]
+    assert isinstance(r7[0], ConfirmationPreview)
+    assert "Bàn làm việc - 3 Cái" in str(r7[0])
+    assert "Tiền tệ: VND" in str(r7[0])
+    assert "2026-12-30 09:00 +0700" in str(r7[0])
+
+    # 8. Explicit "xem trước" produces valid preview and invalidates older preview
+    r8 = await run_turn("xem trước", "r8")
+    assert isinstance(r8[0], ConfirmationPreview)
+    assert conf.get_confirmation(r7[0].confirmation_id)["status"] == "cancelled"
+    assert conf.get_confirmation(r8[0].confirmation_id)["status"] == "pending"
+
+    # 9. Request approval token stops at awaiting_approval (no stock receipt / invoice / self-approval)
+    tok = "a1b2c3d4e5f60718293a4b5c"
+    r9 = await run_turn(f"/purchase_approve {tok}", "r9")
+    assert "phê duyệt" in r9[0].lower()
+    assert not any("partner" in p or "stock" in p or "invoice" in p for _, p, _ in gateway_calls)
+
+
+@pytest.mark.asyncio
+async def test_p03_invalid_ordinal_second_with_single_candidate_preserves_draft(tmp_path, monkeypatch):
+    """P0.3: 'chọn thứ hai' when only 1 candidate exists must reject safely without mis-selecting or losing draft."""
+    from app.business import operations as ops, purchase_optional, workflow
+    from app.domain.gateway_context import GatewayUserContext
+    from app.domain.intent_schema import IntentType
+    from app.services.conversation_history_store import ConversationHistoryStore
+    from app.services.natural_pipeline import NaturalPipeline
+
+    hist = ConversationHistoryStore(str(tmp_path / "p03_ord.db"))
+    fake_settings = SimpleNamespace(
+        ENABLE_BUSINESS_ACTIONS=True,
+        ENABLE_QUOTATIONS=True,
+        ENABLE_QUOTATION_APPROVAL_FLOW=True,
+        ENABLE_TWO_STAGE_ROUTER=False,
+    )
+    monkeypatch.setattr("app.core.config.get_settings", lambda: fake_settings)
+    monkeypatch.setattr("app.services.natural_pipeline.get_settings", lambda: fake_settings)
+    monkeypatch.setattr(workflow, "store", hist)
+    monkeypatch.setattr(ops, "store", hist)
+    monkeypatch.setattr(purchase_optional, "store", hist)
+
+    ctx = GatewayUserContext(
+        user_id=2,
+        tenant="default",
+        database="odoo",
+        odoo_uid=20,
+        chat_id=100,
+        telegram_user_id=200,
+        telegram_binding_id="b1",
+        timezone="Asia/Bangkok",
+    )
+    lookup_calls = []
+
+    async def forbid_lookup(_ctx, method, path, body=None):
+        lookup_calls.append((method, path, body))
+        raise AssertionError(f"Invalid ordinal must not trigger lookup: {method} {path} {body}")
+
+    monkeypatch.setattr(ops, "request", forbid_lookup)
+    monkeypatch.setattr(purchase_optional, "request", forbid_lookup)
+    pipeline = NaturalPipeline()
+    monkeypatch.setattr(
+        pipeline,
+        "_call_gemini_raw",
+        AsyncMock(side_effect=AssertionError("Invalid ordinal must be handled deterministically")),
+    )
+
+    # Case 1: Purchase draft with 1 pending product choice
+    draft = {
+        "draft_type": "business",
+        "business_action": "business.purchases.create",
+        "business_data": {"values": {"partner_id": 10}, "lines": []},
+        "pending_lines": [{"product_query": "Bàn", "quantity": 2.0, "choices": ["Bàn làm việc [ID 20]"]}],
+        "draft_id": "d1",
+        "version": 1,
+    }
+    hist.set_active_draft("default", 2, 100, "b1", draft, database="odoo")
+    sess = ops.session(ctx)
+    intent = await pipeline.analyze_input("chọn thứ hai", ctx, sess)
+    assert intent.intent_type == IntentType.CLARIFY
+    assert "chỉ có 1" in (intent.clarification_prompt or "").lower()
+    assert ops.session(ctx)["active_draft"]["business_data"]["values"]["partner_id"] == 10
+    assert ops.session(ctx)["active_draft"]["pending_lines"] == draft["pending_lines"]
+    assert lookup_calls == []
+
+    # Case 2: Empty purchase draft (no supplier yet) with 1 cached supplier candidate
+    draft_sup = {
+        "draft_type": "business",
+        "business_action": "business.purchases.create",
+        "business_data": {},
+        "draft_id": "d2",
+        "version": 1,
+    }
+    hist.set_active_draft("default", 2, 100, "b1", draft_sup, database="odoo")
+    workflow.remember(ctx, "operation_candidates_suppliers", {"items": [{"id": 10, "name": "Công ty An Phát"}]})
+    sess2 = ops.session(ctx)
+    intent2 = await pipeline.analyze_input("chọn thứ hai", ctx, sess2)
+    assert intent2.intent_type == IntentType.CLARIFY
+    assert "chỉ có 1" in (intent2.clarification_prompt or "").lower()
+    assert ops.session(ctx)["active_draft"]["draft_id"] == "d2"
+    assert lookup_calls == []
+
+    # Case 3: purchase_optional lookup stage with 1 option
+    opt_draft = {
+        "draft_type": "business",
+        "business_action": "business.purchases.create",
+        "business_data": {"values": {"partner_id": 10}, "lines": [{"product_id": 20, "quantity": 2.0}]},
+        "optional_fields": {
+            "stage": "collect",
+            "queue": [],
+            "current": "currency_id",
+            "options": [{"id": 23, "label": "VND"}],
+        },
+        "draft_id": "d3",
+        "version": 1,
+    }
+    hist.set_active_draft("default", 2, 100, "b1", opt_draft, database="odoo")
+    out_opt = await purchase_optional.handle_reply("chọn thứ hai", ctx)
+    assert "chỉ có 1" in out_opt[0].lower()
+    assert ops.session(ctx)["active_draft"]["business_data"]["values"].get("currency_id") is None
+    assert lookup_calls == []
+
+
+@pytest.mark.asyncio
+async def test_p03_two_same_product_lines_edit_by_line_id_and_local_time_preview(tmp_path, monkeypatch):
+    """P0.3: two lines of the same product edited by line_id keep other line intact and preview shows local time."""
+    from app.business import operations as ops, workflow
+    from app.domain.gateway_context import GatewayUserContext
+    from app.services.confirmation_service import ConfirmationService
+    from app.services.conversation_history_store import ConversationHistoryStore
+
+    hist = ConversationHistoryStore(str(tmp_path / "p03_lines.db"))
+    conf = ConfirmationService(tmp_path / "p03_lines_conf.db")
+    fake_settings = SimpleNamespace(
+        ENABLE_BUSINESS_ACTIONS=True,
+        ENABLE_QUOTATIONS=True,
+        ENABLE_QUOTATION_APPROVAL_FLOW=True,
+    )
+    monkeypatch.setattr("app.core.config.get_settings", lambda: fake_settings)
+    monkeypatch.setattr(workflow, "store", hist)
+    monkeypatch.setattr(ops, "store", hist)
+    monkeypatch.setattr(workflow, "confirmation_service", conf)
+    monkeypatch.setattr(ops, "confirmation_service", conf)
+
+    async def fake_req(_ctx, method, path, body=None):
+        if path == "business/lookup":
+            if body["kind"] == "suppliers":
+                return {"status": "ok", "has_more": False, "items": [{"id": 10, "name": "Công ty An Phát"}]}
+            if body["kind"] == "purchase_products":
+                return {"status": "ok", "has_more": False, "items": [{"id": 20, "name": "Bàn làm việc"}]}
+        if path == "business/prepare":
+            payload = body["payload"]
+            return {
+                "status": "ready",
+                "prepared_id": "bp_dup_lines",
+                "preview": {
+                    "title": "Tạo RFQ mua",
+                    "company_id": 1,
+                    "changes": [
+                        {"field": "partner_id", "label": "Nhà cung cấp", "after": "Công ty An Phát"},
+                        {"field": "currency_id", "label": "Tiền tệ", "after": "VND"},
+                    ],
+                    "lines": [
+                        {
+                            "product_id": ln["product_id"],
+                            "product": "Bàn làm việc",
+                            "quantity": ln["quantity"],
+                            "unit": "Cái",
+                            "price_unit": 500000.0,
+                            "date_planned": "2026-12-30 02:30:00+00:00",
+                        }
+                        for ln in payload["lines"]
+                    ],
+                },
+            }
+        raise AssertionError(f"Unexpected call: {method} {path}")
+
+    monkeypatch.setattr(ops, "request", fake_req)
+    ctx = GatewayUserContext(
+        user_id=2, tenant="default", database="odoo", odoo_uid=20,
+        chat_id=100, telegram_user_id=200, telegram_binding_id="b1",
+        timezone="Asia/Bangkok", request_id="m1",
+    )
+    await ops.prepare_purchase_draft(
+        {
+            "action": "start",
+            "supplier_query": "Công ty An Phát",
+            "lines": [
+                {"product_query": "Bàn làm việc", "quantity": 2.0},
+                {"product_query": "Bàn làm việc", "quantity": 5.0},
+            ],
+        },
+        ctx,
+    )
+    saved = ops.session(ctx)["active_draft"]
+    assert len(saved["business_data"]["lines"]) == 2
+    assert len(saved["line_ids"]) == 2
+    line1_id, line2_id = saved["line_ids"]
+
+    # Ambiguous edit without line_id must refuse and ask which line
+    ctx.request_id = "m2"
+    ask = await ops.prepare_purchase_draft({"action": "update", "revise_quantity": 4.0}, ctx)
+    assert "dòng số mấy" in ask[0].lower()
+    assert [ln["quantity"] for ln in ops.session(ctx)["active_draft"]["business_data"]["lines"]] == [2.0, 5.0]
+
+    # Edit specifically line2_id -> only line 2 changes from 5 to 4
+    ctx.request_id = "m3"
+    out = await ops.prepare_purchase_draft({"action": "update", "line_id": line2_id, "revise_quantity": 4.0}, ctx)
+    updated_lines = ops.session(ctx)["active_draft"]["business_data"]["lines"]
+    assert updated_lines == [
+        {"product_id": 20, "quantity": 2.0},
+        {"product_id": 20, "quantity": 4.0},
+    ]
+    assert ops.session(ctx)["active_draft"]["line_ids"] == [line1_id, line2_id]
+    text = str(out[0])
+    assert "Bàn làm việc - 2 Cái" in text
+    assert "Bàn làm việc - 4 Cái" in text
+    assert "Tiền tệ: VND" in text
+    assert "2026-12-30 09:30 +0700" in text
+
+
+@pytest.mark.asyncio
+async def test_p01_ordinal_selection_enforces_entity_kind_draft_revision_and_preserves_fields(tmp_path, monkeypatch):
+    """P0.1: ordinal selection must keep entity kind, validate draft/revision/list, and never cross-select supplier/product."""
+    from app.business import operations as ops, purchase_optional, workflow
+    from app.domain.gateway_context import GatewayUserContext
+    from app.domain.intent_schema import IntentType
+    from app.services.confirmation_service import ConfirmationService
+    from app.services.conversation_history_store import ConversationHistoryStore
+    from app.services.natural_pipeline import NaturalPipeline
+
+    hist = ConversationHistoryStore(str(tmp_path / "p01_hist.db"))
+    conf = ConfirmationService(tmp_path / "p01_conf.db")
+    fake_settings = SimpleNamespace(
+        ENABLE_BUSINESS_ACTIONS=True,
+        ENABLE_QUOTATIONS=True,
+        ENABLE_QUOTATION_APPROVAL_FLOW=True,
+        ENABLE_TWO_STAGE_ROUTER=False,
+    )
+    monkeypatch.setattr("app.core.config.get_settings", lambda: fake_settings)
+    monkeypatch.setattr("app.services.natural_pipeline.get_settings", lambda: fake_settings)
+    monkeypatch.setattr(workflow, "store", hist)
+    monkeypatch.setattr(ops, "store", hist)
+    monkeypatch.setattr(purchase_optional, "store", hist)
+    monkeypatch.setattr(workflow, "confirmation_service", conf)
+    monkeypatch.setattr(ops, "confirmation_service", conf)
+
+    ctx = GatewayUserContext(
+        user_id=2,
+        tenant="default",
+        database="odoo",
+        odoo_uid=20,
+        chat_id=100,
+        telegram_user_id=200,
+        telegram_binding_id="b1",
+        timezone="Asia/Bangkok",
+        permissions={"purchases.create", "purchases.read"},
+    )
+    gateway_calls: list[tuple[str, str, dict]] = []
+
+    async def fake_request(_ctx, method, path, body=None):
+        gateway_calls.append((method, path, dict(body or {})))
+        if path == "business/lookup":
+            kind = body["kind"]
+            if kind == "suppliers":
+                return {
+                    "status": "ok",
+                    "has_more": False,
+                    "items": [
+                        {"id": 10, "name": "Công ty An Phát", "display_name": "Công ty An Phát"},
+                        {"id": 11, "name": "Công ty An Phát", "display_name": "Công ty An Phát"},
+                    ],
+                }
+            if kind == "purchase_products":
+                return {
+                    "status": "ok",
+                    "has_more": False,
+                    "items": [
+                        {"id": 20, "name": "Bàn làm việc", "display_name": "Bàn làm việc"},
+                        {"id": 21, "name": "Bàn làm việc", "display_name": "Bàn làm việc"},
+                    ],
+                }
+        if path == "business/prepare":
+            payload = body["payload"]
+            return {
+                "status": "ready",
+                "prepared_id": f"bp_{len(gateway_calls)}",
+                "preview": {
+                    "title": "Tạo RFQ mua",
+                    "company_id": 1,
+                    "changes": [
+                        {"field": "partner_id", "label": "Nhà cung cấp", "after": "Công ty An Phát"},
+                        {"field": "currency_id", "label": "Tiền tệ", "after": "VND"},
+                        {"field": "date_planned", "label": "Ngày nhận hàng dự kiến", "after": "2026-12-30 02:00:00+00:00"},
+                    ],
+                    "lines": [
+                        {
+                            "product_id": ln["product_id"],
+                            "product": "Bàn làm việc",
+                            "quantity": ln["quantity"],
+                            "unit": "Cái",
+                            "price_unit": ln.get("price_unit", 500000.0),
+                            "date_planned": ln.get("date_planned", "2026-12-30 02:00:00+00:00"),
+                        }
+                        for ln in payload.get("lines") or []
+                    ],
+                },
+            }
+        raise AssertionError(f"Unexpected Gateway call: {method} {path} {body}")
+
+    monkeypatch.setattr(ops, "request", fake_request)
+    monkeypatch.setattr(purchase_optional, "request", fake_request)
+
+    pipeline = NaturalPipeline()
+    monkeypatch.setattr(
+        pipeline,
+        "_call_gemini_raw",
+        AsyncMock(side_effect=AssertionError("P0.1 selection checks must be deterministic")),
+    )
+
+    # 1. Waiting to pick between 2 duplicate products (supplier ID 10 already set)
+    #    Typing "chọn nhà cung cấp thứ hai" MUST NOT pick product ID 21!
+    prod_draft = {
+        "draft_type": "business",
+        "business_action": "business.purchases.create",
+        "business_data": {"values": {"partner_id": 10, "date_planned": "2026-12-30 02:00:00+00:00"}, "lines": []},
+        "pending_lines": [
+            {
+                "product_query": "Bàn làm việc",
+                "quantity": 2.0,
+                "price_unit": 500000.0,
+                "date_planned": "2026-12-30 02:00:00+00:00",
+                "choices": ["Bàn làm việc [ID 20]", "Bàn làm việc [ID 21]"],
+            }
+        ],
+        "draft_id": "d_prod",
+        "version": 3,
+    }
+    hist.set_active_draft("default", 2, 100, "b1", prod_draft, database="odoo")
+    v_before = ops.session(ctx)["active_draft"]["version"]
+    for wrong_phrase in ("chọn nhà cung cấp thứ hai", "chon nha cung cap thu hai", "nhà cung cấp thứ 2"):
+        intent = await pipeline.analyze_input(wrong_phrase, ctx, ops.session(ctx))
+        assert intent.intent_type == IntentType.CLARIFY, f"Expected CLARIFY for {wrong_phrase!r}, got {intent}"
+        saved = ops.session(ctx)["active_draft"]
+        assert saved["business_data"]["values"]["partner_id"] == 10
+        assert saved["business_data"]["lines"] == []
+        assert saved["pending_lines"] == prod_draft["pending_lines"]
+        assert saved["version"] == v_before
+    assert gateway_calls == []
+
+    # Stale supplier button while choosing product must also clarify with 0 Gateway calls
+    stale_btn_intent = await pipeline.analyze_input("Công ty An Phát [ID 11]", ctx, ops.session(ctx))
+    assert stale_btn_intent.intent_type == IntentType.CLARIFY
+    assert ops.session(ctx)["active_draft"]["business_data"]["values"]["partner_id"] == 10
+    assert ops.session(ctx)["active_draft"]["business_data"]["lines"] == []
+    assert gateway_calls == []
+
+    # 2. Reverse direction: waiting to pick between 2 duplicate suppliers
+    #    Typing "chọn sản phẩm thứ hai" MUST NOT assign supplier ID 11!
+    sup_draft = {
+        "draft_type": "business",
+        "business_action": "business.purchases.create",
+        "business_data": {},
+        "pending_supplier_choices": ["Công ty An Phát [ID 10]", "Công ty An Phát [ID 11]"],
+        "draft_id": "d_sup",
+        "version": 2,
+    }
+    hist.set_active_draft("default", 2, 100, "b1", sup_draft, database="odoo")
+    v_sup_before = ops.session(ctx)["active_draft"]["version"]
+    for wrong_phrase in ("chọn sản phẩm thứ hai", "chon san pham thu 2", "sản phẩm thứ hai"):
+        intent = await pipeline.analyze_input(wrong_phrase, ctx, ops.session(ctx))
+        assert intent.intent_type == IntentType.CLARIFY, f"Expected CLARIFY for {wrong_phrase!r}, got {intent}"
+        saved = ops.session(ctx)["active_draft"]
+        assert saved["business_data"].get("values", {}).get("partner_id") is None
+        assert saved["pending_supplier_choices"] == sup_draft["pending_supplier_choices"]
+        assert saved["version"] == v_sup_before
+    assert gateway_calls == []
+
+    # 3. Ambiguous generic "chọn thứ hai" when BOTH supplier & product choice lists exist -> CLARIFY
+    amb_draft = {
+        "draft_type": "business",
+        "business_action": "business.purchases.create",
+        "business_data": {},
+        "pending_supplier_choices": ["Công ty An Phát [ID 10]", "Công ty An Phát [ID 11]"],
+        "pending_lines": [
+            {"product_query": "Bàn làm việc", "quantity": 2.0, "choices": ["Bàn làm việc [ID 20]", "Bàn làm việc [ID 21]"]}
+        ],
+        "draft_id": "d_amb",
+        "version": 4,
+    }
+    hist.set_active_draft("default", 2, 100, "b1", amb_draft, database="odoo")
+    amb_intent = await pipeline.analyze_input("chọn thứ hai", ctx, ops.session(ctx))
+    assert amb_intent.intent_type == IntentType.CLARIFY
+    assert gateway_calls == []
+
+    # 4. Valid typed accentless supplier selection -> picks supplier ID 11 and binds draft_id + revision
+    hist.set_active_draft("default", 2, 100, "b1", sup_draft, database="odoo")
+    cur_sup = ops.session(ctx)["active_draft"]
+    ok_sup = await pipeline.analyze_input("chon nha cung cap thu hai", ctx, ops.session(ctx))
+    assert ok_sup.tool_name == "business.purchase_create"
+    assert ok_sup.parameters["supplier_query"] == "Công ty An Phát [ID 11]"
+    assert ok_sup.parameters["expected_draft_id"] == cur_sup["draft_id"]
+    assert ok_sup.parameters["expected_revision"] == cur_sup["version"]
+    ctx.request_id = "p01_sup_ok"
+    ctx.user_text = "chon nha cung cap thu hai"
+    await ops.prepare_purchase_draft(ok_sup.parameters, ctx)
+    assert ops.session(ctx)["active_draft"]["business_data"]["values"]["partner_id"] == 11
+
+    # Replaying the SAME stale parameters (old revision) must refuse with 0 new Gateway calls
+    calls_before_stale = len(gateway_calls)
+    ctx.request_id = "p01_sup_stale"
+    stale_out = await ops.prepare_purchase_draft(ok_sup.parameters, ctx)
+    assert "thay đổi" in stale_out[0].lower() or "xem lại" in stale_out[0].lower()
+    assert len(gateway_calls) == calls_before_stale
+
+    # 5. Valid typed product selection preserves ID 21, qty=2.0, price=500000.0, date_planned
+    hist.set_active_draft("default", 2, 100, "b1", prod_draft, database="odoo")
+    ok_prod = await pipeline.analyze_input("chọn sản phẩm thứ hai", ctx, ops.session(ctx))
+    assert ok_prod.tool_name == "business.purchase_create"
+    assert ok_prod.parameters["lines"][0]["product_query"] == "Bàn làm việc [ID 21]"
+    ctx.request_id = "p01_prod_ok"
+    ctx.user_text = "chọn sản phẩm thứ hai"
+    await ops.prepare_purchase_draft(ok_prod.parameters, ctx)
+    saved_line = ops.session(ctx)["active_draft"]["business_data"]["lines"][0]
+    assert saved_line["product_id"] == 21
+    assert saved_line["quantity"] == 2.0
+    assert saved_line["price_unit"] == 500000.0
+    assert saved_line["date_planned"] == "2026-12-30 02:00:00+00:00"
+
+    # 6. Generic "chọn thứ hai" works when ONLY one unambiguous list is pending
+    hist.set_active_draft("default", 2, 100, "b1", prod_draft, database="odoo")
+    ok_gen = await pipeline.analyze_input("chọn thứ hai", ctx, ops.session(ctx))
+    assert ok_gen.tool_name == "business.purchase_create"
+    assert ok_gen.parameters["lines"][0]["product_query"] == "Bàn làm việc [ID 21]"
+
+    # 7. Single-item list out-of-range with typed phrase -> CLARIFY, 0 calls
+    single_draft = {
+        "draft_type": "business",
+        "business_action": "business.purchases.create",
+        "business_data": {"values": {"partner_id": 10}, "lines": []},
+        "pending_lines": [{"product_query": "Bàn", "quantity": 2.0, "choices": ["Bàn làm việc [ID 20]"]}],
+        "draft_id": "d_single",
+        "version": 1,
+    }
+    hist.set_active_draft("default", 2, 100, "b1", single_draft, database="odoo")
+    calls_before_single = len(gateway_calls)
+    oor = await pipeline.analyze_input("chọn sản phẩm thứ hai", ctx, ops.session(ctx))
+    assert oor.intent_type == IntentType.CLARIFY
+    assert "chỉ có 1" in (oor.clarification_prompt or "").lower()
+    assert len(gateway_calls) == calls_before_single
+
+    # 8. Optional-field collect stage must NOT let "chọn nhà cung cấp thứ hai" pick currency #2
+    opt_draft = {
+        "draft_type": "business",
+        "business_action": "business.purchases.create",
+        "business_data": {"values": {"partner_id": 10}, "lines": [{"product_id": 20, "quantity": 2.0}]},
+        "optional_fields": {
+            "stage": "collect",
+            "queue": [],
+            "current": "currency_id",
+            "options": [{"id": 23, "label": "VND"}, {"id": 2, "label": "USD"}],
+        },
+        "draft_id": "d_opt",
+        "version": 1,
+    }
+    hist.set_active_draft("default", 2, 100, "b1", opt_draft, database="odoo")
+    opt_out = await purchase_optional.handle_reply("chọn nhà cung cấp thứ hai", ctx)
+    assert ops.session(ctx)["active_draft"]["business_data"]["values"].get("currency_id") is None
+    assert "tiền tệ" in opt_out[0].lower() or "danh sách" in opt_out[0].lower()

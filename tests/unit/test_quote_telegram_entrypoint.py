@@ -17,10 +17,20 @@ from app.services.confirmation_service import ConfirmationService
 from app.services.turn_ledger import TurnLedger
 
 
+def _callback(text):
+    if not text.startswith("/quote_"):
+        return {}
+    command, target = text[1:].split()
+    return {"verified_event": dict(command=command, target=target, actor_id=77, chat_id=77,
+        message_id=42, binding_id="fixture", event_id="test-event", source_request_id="tg-41",
+        expires_at=4102444800)}
+
+
 def test_reviewer_feedback_thread_three_updates_and_switch(tmp_path, monkeypatch):
     from app.business import quote_saved_interaction
     settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
-        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345',
+        AGENT_TO_GATEWAY_SECRET='test_agent_secret_for_quote_turn_123456')
     store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
     monkeypatch.setattr(internal, 'conversation_history_store', store)
     monkeypatch.setattr(internal, 'turn_ledger', TurnLedger(tmp_path / 'turns.db'))
@@ -61,7 +71,7 @@ def test_reviewer_feedback_thread_three_updates_and_switch(tmp_path, monkeypatch
             'Authorization': 'Bearer test_gateway_secret_for_quote_turn_12345'}, json={
             'request_id': f'reviewer-feedback-{number}', 'gateway_user_id': 42,
             'telegram_user_id': 77, 'chat_id': 77, 'telegram_binding_id': 'fixture',
-            'text': text})
+            'text': text, **_callback(text)})
         assert response.status_code == 200
         return response.json()['messages'][0]
     send(0, '/quote_feedback ' + a)
@@ -112,7 +122,8 @@ def quotation_registry_for_explicit_test_settings(monkeypatch):
 def test_saved_quote_line_edit_from_telegram_turn(tmp_path, monkeypatch, message, expected):
     from app.business import quote_saved_interaction
     settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
-        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345',
+        AGENT_TO_GATEWAY_SECRET='test_agent_secret_for_quote_turn_123456')
     store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
     monkeypatch.setattr(internal, 'conversation_history_store', store)
     monkeypatch.setattr(internal, 'turn_ledger', TurnLedger(tmp_path / 'turns.db'))
@@ -149,7 +160,8 @@ def test_saved_quote_line_edit_from_telegram_turn(tmp_path, monkeypatch, message
 def test_direct_quote_edit_reply_pdf_from_telegram_turn(tmp_path, monkeypatch):
     from app.business import quote_saved_interaction
     settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
-        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345',
+        AGENT_TO_GATEWAY_SECRET='test_agent_secret_for_quote_turn_123456')
     store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
     monkeypatch.setattr(internal, 'conversation_history_store', store)
     monkeypatch.setattr(internal, 'turn_ledger', TurnLedger(tmp_path / 'turns.db'))
@@ -190,7 +202,8 @@ def test_direct_quote_edit_reply_pdf_from_telegram_turn(tmp_path, monkeypatch):
 @pytest.fixture
 def optional_menu_turn(tmp_path, monkeypatch):
     settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
-        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345',
+        AGENT_TO_GATEWAY_SECRET='test_agent_secret_for_quote_turn_123456')
     store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
     confirmations = ConfirmationService(tmp_path / 'confirmations.db')
     for module in (quote_collector, workflow):
@@ -229,7 +242,7 @@ def optional_menu_turn(tmp_path, monkeypatch):
             'Authorization': 'Bearer test_gateway_secret_for_quote_turn_12345'}, json={
             'request_id': f'optional-reopen-{number}', 'gateway_user_id': 42,
             'telegram_user_id': 77, 'chat_id': 77, 'telegram_binding_id': 'fixture',
-            'text': text})
+            'text': text, **_callback(text)})
         assert response.status_code == 200
         return response.json()
     def draft():
@@ -309,7 +322,7 @@ def test_customer_row_stops_before_next_pricelist_in_telegram_turn(
             'Authorization': 'Bearer test_gateway_secret_for_quote_turn_12345'}, json={
             'request_id': f'customer-boundary-{extractor}-{prior_draft}-{number}',
             'gateway_user_id': 42, 'telegram_user_id': 77, 'chat_id': 77,
-            'telegram_binding_id': 'fixture', 'text': text})
+            'telegram_binding_id': 'fixture', 'text': text, **_callback(text)})
         assert response.status_code == 200
         return response.json()
     if prior_draft == 'other':
@@ -395,7 +408,7 @@ def test_numbered_customer_name_in_multiline_telegram_turn(tmp_path, monkeypatch
             'Authorization': 'Bearer test_gateway_secret_for_quote_turn_12345'}, json={
             'request_id': f'numeric-customer-{model_result}-{number}', 'gateway_user_id': 42,
             'telegram_user_id': 77, 'chat_id': 77, 'telegram_binding_id': 'fixture',
-            'text': text})
+            'text': text, **_callback(text)})
         assert response.status_code == 200
         return response.json()
 
@@ -536,7 +549,8 @@ def test_menu_defaults_edit_skip_and_confirmation_payload_through_telegram(optio
 
 def test_tao_giup_minh_goes_through_quote_collector(tmp_path, monkeypatch):
     settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
-        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345',
+        AGENT_TO_GATEWAY_SECRET='test_agent_secret_for_quote_turn_123456')
     store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
     monkeypatch.setattr(internal, 'conversation_history_store', store)
     monkeypatch.setattr(workflow, 'store', store)
@@ -572,7 +586,8 @@ def test_tao_giup_minh_goes_through_quote_collector(tmp_path, monkeypatch):
 
 def test_customer_retry_and_combined_facts_through_telegram_turn(tmp_path, monkeypatch):
     settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
-        ENABLE_REPORTING=False, GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+        ENABLE_REPORTING=False, GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345',
+        AGENT_TO_GATEWAY_SECRET='test_agent_secret_for_quote_turn_123456')
     store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
     monkeypatch.setattr(internal, 'conversation_history_store', store)
     monkeypatch.setattr(workflow, 'store', store)
@@ -673,7 +688,8 @@ def test_customer_retry_and_combined_facts_through_telegram_turn(tmp_path, monke
 
 def test_pricelist_answer_never_becomes_product_in_new_or_old_telegram_draft(tmp_path, monkeypatch):
     settings = Settings(INTEGRATION_MODE='gateway', ENABLE_QUOTATIONS=True,
-        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345')
+        GATEWAY_TO_AGENT_SECRET='test_gateway_secret_for_quote_turn_12345',
+        AGENT_TO_GATEWAY_SECRET='test_agent_secret_for_quote_turn_123456')
     store = ConversationHistoryStore(str(tmp_path / 'conversation.db'))
     monkeypatch.setattr(internal, 'conversation_history_store', store)
     monkeypatch.setattr(workflow, 'store', store)

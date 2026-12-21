@@ -48,6 +48,8 @@ class GatewayUserContext:
     google_account_id: Optional[int] = None
     google_account_email: Optional[str] = None
     google_selection_version: Optional[int] = None
+    request_id: Optional[str] = None
+    user_text: str = field(default="", repr=False)
 
     @property
     def owner_key(self) -> str:

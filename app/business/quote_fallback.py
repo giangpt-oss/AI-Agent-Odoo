@@ -214,6 +214,321 @@ def _multiline_facts(clauses, draft, facts):
             facts['customer_query'] = candidate
 
 
+def _parse_date_value(norm_clause: str, *, allow_bare: bool) -> str | None:
+    s = re.sub(r'\s+', ' ', norm_clause).strip()
+    m_iso = re.search(r'\b(?:(?:ngay\s+)?(?:het han|hieu luc den|co hieu luc den)(?:\s+bao gia)?(?:\s+ngay)?\s*:?\s*)(\d{4})[/-](\d{1,2})[/-](\d{1,2})\b', s)
+    if not m_iso and allow_bare:
+        m_iso = re.fullmatch(r'(?:ngay\s+)?(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:\s+nhe|\s+a)?', s)
+    if m_iso:
+        try:
+            return date(int(m_iso[1]), int(m_iso[2]), int(m_iso[3])).isoformat()
+        except ValueError:
+            return None
+    m_dmy = re.search(r'\b(?:het han|hieu luc den|co hieu luc den)(?:\s+bao gia)?(?:\s+ngay)?\s*:?\s*(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})\b', s)
+    if not m_dmy and allow_bare:
+        m_dmy = re.fullmatch(r'(?:ngay\s+)?(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})(?:\s+nhe|\s+a)?', s)
+    if m_dmy:
+        year = int(m_dmy[3])
+        if year < 100:
+            year += 2000
+        try:
+            return date(year, int(m_dmy[2]), int(m_dmy[1])).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_anchor_segmented(original: str, draft: dict, today=None) -> dict | None:
+    """Parse single-line comma/semicolon/pipe quotation dumps while preserving internal commas
+    inside customer names (e.g. '..., Trường') and product names (e.g. 'Dụng cụ..., ngón tay Model: SY-HR03E, 8').
+    """
+    from app.business.quote_local import _extract_payment_term_phrase
+
+    if '\n' in original:
+        return None
+    # Strip optional leading creation command ("Tạo báo giá: ..." / "Tạo báo giá cho ...")
+    body = original.strip()
+    norm_body, body_offsets = normalized_with_map(body)
+    lead = re.match(r'^(?:' + ACTION + r'\s+)?(?:' + POLITE + r'\s+)*bao\s+gia(?:\s+cho)?\s*:?\s*', norm_body)
+    if lead and lead.end() < len(norm_body):
+        body = body[body_offsets[lead.end()]:].strip(' ,;:|')
+
+    # Split into raw spans separated by ',', ';', or '|'
+    spans: list[tuple[int, int, str]] = []
+    pos = 0
+    for sep in re.finditer(r'[,;|]+', body):
+        seg = body[pos:sep.start()]
+        if seg.strip():
+            lpad = len(seg) - len(seg.lstrip())
+            rpad = len(seg) - len(seg.rstrip())
+            spans.append((pos + lpad, sep.start() - rpad, seg.strip()))
+        pos = sep.end()
+    tail = body[pos:]
+    if tail.strip():
+        lpad = len(tail) - len(tail.lstrip())
+        rpad = len(tail) - len(tail.rstrip())
+        spans.append((pos + lpad, len(body) - rpad, tail.strip()))
+    if len(spans) < 3:
+        return None
+
+    tags: list[tuple[str, object]] = []
+    anchor_count = 0
+    for _, _, chunk in spans:
+        c_norm = re.sub(r'\s+', ' ', plain(chunk)).strip()
+        # 1. Date anchor
+        d_val = _parse_date_value(c_norm, allow_bare=True)
+        if d_val:
+            tags.append(('date', d_val))
+            anchor_count += 1
+            continue
+        # 2. Pricelist anchor
+        m_pl = re.fullmatch(
+            r'(?:(?:dung|lay|ap dung|chon)\s+)?(?:bang\s*gia|bg|pricelist)\s*(?:la\s*|:)?\s*(.+)',
+            c_norm,
+        )
+        if m_pl:
+            # Keep original casing/accents of chunk (strip optional leading label colon only)
+            cleaned_pl = re.sub(r'^(?:dùng|lấy|áp dụng|chọn)\s+', '', chunk, flags=re.I).strip()
+            cleaned_pl = re.sub(r'^(?:bảng\s*giá|bang\s*gia|bg|pricelist)\s*:\s*', '', cleaned_pl, flags=re.I).strip()
+            tags.append(('pricelist', cleaned_pl or chunk))
+            anchor_count += 1
+            continue
+        if re.fullmatch(
+            r'(?:gia\s+(?:cho\s+)?)?(?:(?:kh|khach\s+hang)\s+)?(?:thuong\s+mai|benh\s+vien|mac\s+dinh|dai\s+ly|ban\s+le|ban\s+buon|si)(?:\s*\([a-z]{3}\))?',
+            c_norm,
+        ):
+            tags.append(('pricelist', chunk))
+            anchor_count += 1
+            continue
+        # 3. Payment term anchor (single-chunk exact or synonym)
+        pt_val, pt_rest = _extract_payment_term_phrase(chunk, {**draft, 'quotation_data': {**(draft.get('quotation_data') or {}), 'validity_date': '2099-01-01'}})
+        if pt_val and not pt_rest:
+            tags.append(('payment_term', pt_val))
+            anchor_count += 1
+            continue
+        # 4. Standalone quantity anchor (bare positive number or "SL: N" / "số lượng N")
+        m_qty = re.fullmatch(r'(?:(?:so\s+luong|sl)\s*(?:la|:)?\s*)?(\d+(?:[.,]\d+)?)(?:\s+' + UNITS + r')?', c_norm)
+        if m_qty:
+            qnum = float(m_qty[1].replace(',', '.'))
+            if qnum > 0:
+                tags.append(('quantity', int(qnum) if qnum.is_integer() else qnum))
+                anchor_count += 1
+                continue
+        tags.append(('other', chunk))
+
+    if anchor_count < 2:
+        return None
+
+    parsed: dict = {}
+    groups: list[tuple[int, int, str, object | None]] = []
+    idx = 0
+    while idx < len(spans):
+        kind, val = tags[idx]
+        if kind == 'date' and 'validity_date' not in parsed:
+            parsed['validity_date'] = val
+            idx += 1
+            continue
+        if kind == 'pricelist' and 'pricelist_query' not in parsed:
+            parsed['pricelist_query'] = val
+            idx += 1
+            continue
+        if kind == 'payment_term' and 'payment_term_query' not in parsed:
+            parsed['payment_term_query'] = val
+            idx += 1
+            continue
+        if kind == 'other':
+            start_i = idx
+            while idx < len(spans) and tags[idx][0] == 'other':
+                idx += 1
+            end_i = idx - 1
+            combined_text = body[spans[start_i][0]:spans[end_i][1]].strip(' ,;:|')
+            attached_qty = None
+            if idx < len(spans) and tags[idx][0] == 'quantity':
+                attached_qty = tags[idx][1]
+                idx += 1
+            groups.append((start_i, end_i, combined_text, attached_qty))
+            continue
+        idx += 1
+
+    product_rows: list[tuple[str, object]] = []
+    customer_candidates: list[str] = []
+    _polite_only = {'nhe', 'nha', 'a', 'di', 'voi', 'nao', 'giup', 'ok', 'da', 'vang'}
+    for _, _, seg_text, qty in groups:
+        seg_clean = re.sub(r'^(?:tên\s+khách\s+hàng|khách\s+hàng|khách|sản\s+phẩm|hàng\s+hóa)\s*:\s*', '', seg_text, flags=re.I).strip(' .!?,;:|')
+        if not seg_clean or plain(seg_clean) in _polite_only:
+            continue
+        if qty is not None:
+            product_rows.append((seg_clean, qty))
+        else:
+            inline_lines = _product_lines(seg_clean)
+            if inline_lines:
+                product_rows.extend(inline_lines)
+            else:
+                customer_candidates.append(seg_clean)
+
+    if product_rows:
+        parsed['line_updates'] = [
+            {'line_index': i, 'product_query': name, 'quantity': q}
+            for i, (name, q) in enumerate(product_rows, 1)
+        ]
+    if len(customer_candidates) == 1 and customer_candidates[0]:
+        parsed['customer_query'] = customer_candidates[0]
+    return parsed if len(parsed) >= 2 else None
+
+
+def _extract_inline_anchored(original: str, draft: dict, today=None) -> dict | None:
+    """Parse continuous single-line quotation text with NO commas/punctuation (and optionally NO accents),
+    using embedded inline anchors (pricelist, date, payment term, trailing quantity).
+    """
+    if '\n' in original:
+        return None
+    body = original.strip()
+    norm_body, body_offsets = normalized_with_map(body)
+    lead = re.match(r'^(?:' + ACTION + r'\s+)?(?:' + POLITE + r'\s+)*bao\s+gia(?:\s+cho)?\s*:?\s*', norm_body)
+    if lead and lead.end() < len(norm_body):
+        body = body[body_offsets[lead.end()]:].strip(' ,;:|')
+    norm, offsets = normalized_with_map(body)
+    if len(norm.split()) < 4:
+        return None
+
+    anchors: list[tuple[int, int, str, object]] = []
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= a_s or s >= a_e) for a_s, a_e, _, _ in anchors)
+
+    # 1. Pricelist inline anchor
+    pl_pat = re.compile(
+        r'\b(?:(?:dung|lay|ap\s+dung|chon)\s+)?'
+        r'(?:(?:bang\s*gia|bg|(?<!bao\s)gia\s+cho)\s*:?\s*(?:(?:cho\s+)?(?:kh|khach\s+hang)\s+)?'
+        r'(thuong\s+mai|benh\s+vien|mac\s+dinh|dai\s+ly|ban\s+le|ban\s+buon)'
+        r'|(?:kh|khach\s+hang)\s+(thuong\s+mai|benh\s+vien))(?:\s*\([a-z]{3}\))?\b'
+    )
+    m_pl = pl_pat.search(norm)
+    if m_pl:
+        raw_pl = original_slice(body, offsets, m_pl.start(), m_pl.end())
+        cleaned_pl = re.sub(r'^(?:dùng|lấy|áp dụng|chọn)\s+', '', raw_pl, flags=re.I).strip()
+        cleaned_pl = re.sub(r'^(?:bảng\s*giá|bang\s*gia|bg)\s*:?\s*', '', cleaned_pl, flags=re.I).strip()
+        anchors.append((m_pl.start(), m_pl.end(), 'pricelist', cleaned_pl or raw_pl))
+
+    # 2. Date inline anchor (DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, YYYY-MM-DD, DD/MM/YY, or space-separated DD MM 20YY)
+    date_pats = [
+        (r'\b(?:(?:ngay\s+)?(?:het\s+han|hieu\s+luc\s+den|co\s+hieu\s+luc\s+den)(?:\s+bao\s+gia)?(?:\s+ngay)?\s*:?\s*)?(\d{4})[/-](\d{1,2})[/-](\d{1,2})\b', 'ymd'),
+        (r'\b(?:(?:ngay\s+)?(?:het\s+han|hieu\s+luc\s+den|co\s+hieu\s+luc\s+den)(?:\s+bao\s+gia)?(?:\s+ngay)?\s*:?\s*|ngay\s+)?(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})\b', 'dmy'),
+        (r'\b(?:(?:ngay\s+)?(?:het\s+han|hieu\s+luc\s+den|co\s+hieu\s+luc\s+den)(?:\s+bao\s+gia)?(?:\s+ngay)?\s*:?\s*|ngay\s+)?([0-3]?\d)\s+([01]?\d)\s+(20\d{2})\b', 'dmy'),
+    ]
+    for pat_s, order_kind in date_pats:
+        for m_dt in re.finditer(pat_s, norm):
+            if _overlaps(m_dt.start(), m_dt.end()):
+                continue
+            try:
+                if order_kind == 'ymd':
+                    d_iso = date(int(m_dt[1]), int(m_dt[2]), int(m_dt[3])).isoformat()
+                else:
+                    yr = int(m_dt[3])
+                    if yr < 100:
+                        yr += 2000
+                    d_iso = date(yr, int(m_dt[2]), int(m_dt[1])).isoformat()
+            except ValueError:
+                continue
+            anchors.append((m_dt.start(), m_dt.end(), 'date', d_iso))
+            break
+        if any(k == 'date' for _, _, k, _ in anchors):
+            break
+
+    # 3. Payment term inline anchor
+    pt_prefix = r'(?:(?:dieu\s+khoan(?:\s+thanh\s+toan)?|dktt|phuong\s+thuc(?:\s+thanh\s+toan)?)(?:\s+la|\s*:)?\s*)?'
+    pt_pats = [
+        (pt_prefix + r'(\d+\s*%\s*tra\s+ngay\s*,?\s*(?:con\s+lai(?:\s+tra)?\s+)?(?:trong\s+)?\d+\s*ngay)\b', None),
+        (pt_prefix + r'(trong\s+\d+\s*ngay\s*,?\s*giam\s+\d+(?:[.,]\d+)?\s*%\s*trong\s+\d+\s*ngay)\b', None),
+        (pt_prefix + r'(\d+\s*ngay\s*,?\s*vao\s+ngay\s+\d+)\b', None),
+        (pt_prefix + r'(\d+\s*ngay\s+sau\s+(?:ngay\s+)?cuoi\s+thang\s+(?:ke\s+tiep|sau|toi))\b', '{days} ngày sau ngày cuối tháng kế tiếp'),
+        (pt_prefix + r'(?:thanh\s+toan\s+)?(cuoi\s+thang\s+(?:ke\s+tiep|sau|toi)|het\s+thang\s+sau|end\s+of\s+(?:following|next)\s+month)\b', 'Cuối tháng kế tiếp'),
+        (pt_prefix + r'(?:(?:thanh\s+toan|tra(?:\s+tien)?|tt)\s+ngay(?:\s+lap\s+tuc)?|ngay\s+lap\s+tuc|immediate(?:\s+payment)?)\b', 'Thanh toán ngay'),
+        (r'\b(?:(?:dieu\s+khoan(?:\s+thanh\s+toan)?|dktt)(?:\s+la|\s*:)?\s+|(?:thanh\s+toan|tt)(?:\s+trong|\s+sau|\s+la|\s*:)?\s+|tra(?:\s+tien)?\s+(?:trong|sau)\s+|net\s+)(\d+)\s*(?:ngay|days?|d)\b', '{days} ngày'),
+        (r'\bnet\s*(\d+)\b', '{days} ngày'),
+    ]
+    if any(k == 'date' for _, _, k, _ in anchors):
+        pt_pats.append((r'\b(\d+)\s*(?:ngay|days?|d)\b', '{days} ngày'))
+    for pat_s, tmpl in pt_pats:
+        found_pt = False
+        for m_pt in re.finditer(pat_s, norm):
+            if _overlaps(m_pt.start(), m_pt.end()):
+                continue
+            if tmpl is None:
+                val = original_slice(body, offsets, m_pt.start(1), m_pt.end(1))
+            elif '{days}' in tmpl:
+                dm = re.search(r'\d+', m_pt.group(1))
+                val = tmpl.format(days=dm.group(0) if dm else m_pt.group(1))
+            else:
+                val = tmpl
+            anchors.append((m_pt.start(), m_pt.end(), 'payment_term', val))
+            found_pt = True
+            break
+        if found_pt:
+            break
+
+    if len(anchors) < 2:
+        return None
+
+    anchors.sort(key=lambda item: item[0])
+    parsed: dict = {}
+    for _, _, k, v in anchors:
+        if k == 'date' and 'validity_date' not in parsed:
+            parsed['validity_date'] = v
+        elif k == 'pricelist' and 'pricelist_query' not in parsed:
+            parsed['pricelist_query'] = v
+        elif k == 'payment_term' and 'payment_term_query' not in parsed:
+            parsed['payment_term_query'] = v
+
+    # Collect non-anchor text gaps between anchors
+    gaps: list[str] = []
+    cursor = 0
+    for a_s, a_e, _, _ in anchors:
+        if a_s > cursor:
+            seg = original_slice(body, offsets, cursor, a_s).strip(' ,;:|')
+            if seg:
+                gaps.append(seg)
+        cursor = a_e
+    if cursor < len(norm):
+        seg = original_slice(body, offsets, cursor, len(norm)).strip(' ,;:|')
+        if seg:
+            gaps.append(seg)
+
+    product_rows: list[tuple[str, object]] = []
+    customer_candidates: list[str] = []
+    _polite_only = {'nhe', 'nha', 'a', 'di', 'voi', 'nao', 'giup', 'ok', 'da', 'vang'}
+    for seg in gaps:
+        seg_clean = re.sub(r'^(?:tên\s+khách\s+hàng|khách\s+hàng|khách|sản\s+phẩm|hàng\s+hóa)\s*:?\s*', '', seg, flags=re.I).strip(' .!?,;:|')
+        if not seg_clean or plain(seg_clean) in _polite_only:
+            continue
+        inline_lines = _product_lines(seg_clean)
+        if inline_lines:
+            product_rows.extend(inline_lines)
+            continue
+        # Trailing bare quantity or "sl N" / "so luong N" on a product segment
+        seg_norm, seg_off = normalized_with_map(seg_clean)
+        m_tail_qty = re.search(
+            r'\s+(?:(?:so\s+luong|sl)\s*:?\s*)?(\d+(?:[.,]\d+)?)(?:\s+' + UNITS + r')?$',
+            seg_norm,
+        )
+        if m_tail_qty and m_tail_qty.start() > 0:
+            qnum = float(m_tail_qty[1].replace(',', '.'))
+            prod_part = original_slice(seg_clean, seg_off, 0, m_tail_qty.start()).strip(' ,;:-')
+            if prod_part and qnum > 0:
+                product_rows.append((prod_part, int(qnum) if qnum.is_integer() else qnum))
+                continue
+        customer_candidates.append(seg_clean)
+
+    if product_rows:
+        parsed['line_updates'] = [
+            {'line_index': i, 'product_query': name, 'quantity': q}
+            for i, (name, q) in enumerate(product_rows, 1)
+        ]
+    if len(customer_candidates) == 1 and customer_candidates[0]:
+        parsed['customer_query'] = customer_candidates[0]
+    return parsed if len(parsed) >= 2 else None
+
+
 def extract(text, draft=None, session=None, today=None, strict=False):
     draft, session = draft or {}, session or {}
     original = text.strip()
@@ -230,7 +545,20 @@ def extract(text, draft=None, session=None, today=None, strict=False):
         return None
     if active:
         amount = r'(?:\d+|' + '|'.join(NUMBER_WORDS) + r')'
-        correction = re.search(r'\b(?:doi|sua)(?:\s+tu\s+\d+)?\s+(?:len|thanh|xuong)\s+(' + amount + r')\b', norm)
+        existing_lines = (draft.get('quotation_data') or {}).get('lines') or []
+        if len(existing_lines) == 1 and existing_lines[0].get('quantity'):
+            cur_qty = float(existing_lines[0]['quantity'])
+            rel_dec = re.search(r'\b(?:giam|bot|tru)(?:\s+(?:so luong|sl))?\s+(?:di|bot)\s+(' + amount + r')\b', norm)
+            if rel_dec:
+                delta = _quantity(rel_dec[1])
+                if delta and cur_qty - delta > 0:
+                    return {'action': 'update', 'quantity': cur_qty - delta}
+            rel_inc = re.search(r'\b(?:tang|them|cong)(?:\s+(?:so luong|sl))?\s+(?:len\s+)?them\s+(' + amount + r')\b', norm)
+            if rel_inc:
+                delta = _quantity(rel_inc[1])
+                if delta:
+                    return {'action': 'update', 'quantity': cur_qty + delta}
+        correction = re.search(r'\b(?:doi|sua|giam|tang)(?:\s+(?:so luong|sl))?(?:\s+tu\s+\d+)?\s+(?:len|thanh|xuong|con)\s+(' + amount + r')\b', norm)
         if correction:
             return {'action': 'update', 'quantity': _quantity(correction[1])}
         alternatives = re.findall(r'\b(?:chuyen sang|doi sang|lay lai|lay|con)\s+(' + amount + r')\b', norm)
@@ -265,34 +593,45 @@ def extract(text, draft=None, session=None, today=None, strict=False):
     for clause in clauses:
         normalized, offsets = normalized_with_map(clause)
         # Explicit date and payment terms use distinct anchors; bare DD/MM/YYYY is accepted when active draft needs validity_date.
-        date_match = re.search(r'\b(?:het han|hieu luc den|co hieu luc den)(?:\s+bao gia)?(?:\s+ngay)?\s*:?\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b', normalized)
-        if not date_match and (active or creating) and not data.get('validity_date'):
-            date_match = re.fullmatch(r'(?:ngay\s+)?(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s+nhe|\s+a)?', normalized.strip())
-        if date_match:
-            try:
-                facts['validity_date'] = date(int(date_match[3]), int(date_match[2]), int(date_match[1])).isoformat()
-            except ValueError:
-                pass
+        parsed_date = _parse_date_value(normalized, allow_bare=bool((active or creating) and not data.get('validity_date')))
+        if parsed_date:
+            facts['validity_date'] = parsed_date
             continue
         duration = re.search(r'\b(?:bao gia\s+)?(?:co hieu luc|het han sau)\s+(\d+)\s+ngay\b', normalized)
         if duration:
             facts['validity_date'] = ((today or date.today()) + timedelta(days=int(duration[1]))).isoformat()
             continue
         immediate_term = re.search(
-            r'\b(?:(?:dieu khoan\s+)?thanh toan|tra(?:\s+tien)?)\s+(ngay(?:\s+lap\s+tuc)?)\b|\b(immediate\s+payment)\b',
+            r'\b(?:(?:dieu khoan\s+)?(?:thanh toan|tt)|tra(?:\s+tien)?)\s+(ngay(?:\s+lap\s+tuc)?)\b|\b(ngay\s+lap\s+tuc)\b|\b(immediate(?:\s+payment)?)\b',
             normalized,
         )
         if immediate_term:
             facts['payment_term_query'] = 'Thanh toán ngay'
             continue
-        term = re.search(r'\b(?:dieu khoan\s+)?thanh toan(?:\s+trong|\s+la|\s*:)?\s*(\d+\s+ngay)\b|\btra(?:\s+tien)?\s+trong\s+(\d+\s+ngay)\b', normalized)
+        term = re.search(
+            r'\b(?:dieu khoan\s+)?(?:thanh toan|tt)(?:\s+trong|\s+sau|\s+la|\s*:)?\s*(\d+)\s*(?:ngay|days?|d)\b'
+            r'|\btra(?:\s+tien)?\s+(?:trong|sau)\s+(\d+)\s*(?:ngay|days?|d)\b'
+            r'|\bnet\s*(\d+)\b',
+            normalized,
+        )
         if term:
-            selected = term.group(1) or term.group(2)
-            facts['payment_term_query'] = re.sub(r'ngay$', 'ngày', selected)
+            days_val = term.group(1) or term.group(2) or term.group(3)
+            facts['payment_term_query'] = f'{days_val} ngày'
             continue
-        price = re.search(r'\b(?:bang gia|dung gia|lay gia|gia)\s+(mac dinh|benh vien|thuong mai)\b', normalized)
+        price = re.search(
+            r'\b(?:bang\s*gia|bg|dung\s+gia|lay\s+gia|(?<!bao\s)gia(?:\s+cho\s+(?:kh|khach\s+hang))?)\s+((?:(?:kh|khach\s+hang)\s+)?(?:mac dinh|benh vien|thuong mai))\b',
+            normalized,
+        )
         if price:
-            facts['pricelist_query'] = original_slice(clause, offsets, *price.span(1))
+            m_full_pl = re.fullmatch(r'\s*(?:bang\s*gia|bg)\s*:?\s*(.+?)\s*', normalized)
+            if m_full_pl:
+                facts['pricelist_query'] = original_slice(clause, offsets, *m_full_pl.span(1))
+            else:
+                facts['pricelist_query'] = original_slice(clause, offsets, *price.span(1))
+            continue
+        m_any_pl = re.fullmatch(r'\s*(?:bang\s*gia|bg)\s*:?\s*([^\d/]{2,60})\s*', normalized)
+        if m_any_pl:
+            facts['pricelist_query'] = original_slice(clause, offsets, *m_any_pl.span(1))
             continue
         if labelled_customer and re.search(r'\b(?:ten khach hang|khach hang|khach)\s*:', normalized):
             continue
@@ -322,6 +661,20 @@ def extract(text, draft=None, session=None, today=None, strict=False):
                                  for i, (name, amount) in enumerate(lines, 1)]
     if (active or creating) and '\n' in original:
         _multiline_facts(clauses, draft, facts)
+    elif (active or creating) and (unknown or not facts.get('customer_query') or not facts.get('line_updates')):
+        segmented = _extract_anchor_segmented(original, draft, today=today) or _extract_inline_anchored(original, draft, today=today)
+        if segmented:
+            for k, v in segmented.items():
+                if k == 'customer_query':
+                    cur_c = facts.get('customer_query')
+                    if not cur_c or (plain(v).startswith(plain(cur_c)) and len(v) > len(cur_c)):
+                        facts['customer_query'] = v
+                elif k == 'line_updates' and not facts.get('line_updates'):
+                    facts['line_updates'] = v
+                elif k not in facts:
+                    facts[k] = v
+            if segmented.get('customer_query') and segmented.get('line_updates'):
+                unknown = False
     if active and not lines:
         if not facts.get('pricelist_query') and re.fullmatch(r'(?:dung\s+)?(?:gia\s+)?(?:mac dinh|benh vien|thuong mai)(?:\s+nhe|\s+a|\s+voi)?', norm):
             normalized, offsets = normalized_with_map(original)
