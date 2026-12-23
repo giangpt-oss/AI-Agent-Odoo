@@ -189,14 +189,18 @@ def recover_pending_multiline_facts(draft, history):
         source_lines = facts.get('line_updates') or []
         existing_lines = payload.get('lines') or []
         if (numbered_customer and customer == saved_customer and customer in text.splitlines()
-                and source_lines and len(existing_lines) == len(source_lines) + 1
+                and source_lines and len(existing_lines) in (len(source_lines), len(source_lines) + 1)
                 and not existing_lines[0].get('product_id')
                 and existing_lines[0].get('quantity') == int(numbered_customer[1])
                 and plain(hints.get('product_query_1') or '') == plain(numbered_customer[2])
-                and all(plain(hints.get(f'product_query_{index + 1}') or '') == plain(line['product_query'])
-                        and existing_lines[index].get('quantity') == line.get('quantity')
-                        for index, line in enumerate(source_lines, 1))):
+                and ((len(existing_lines) == len(source_lines) == 1) or
+                     all(plain(hints.get(f'product_query_{index + 1}') or '') == plain(line['product_query'])
+                         and existing_lines[index].get('quantity') == line.get('quantity')
+                         for index, line in enumerate(source_lines, 1)))):
             existing_lines.pop(0)
+            if (payload.get('client_order_ref') == numbered_customer[1]
+                    and 'tham chiếu' not in text.casefold()):
+                payload.pop('client_order_ref', None)
             hints.pop('product_query_1', None)
             for key in list(hints):
                 match = re.fullmatch(r'(product_query_|product_label_)(\d+)(.*)', key)
@@ -204,6 +208,19 @@ def recover_pending_multiline_facts(draft, history):
                     hints[f'{match[1]}{int(match[2]) - 1}{match[3]}'] = hints.pop(key)
             if (hints.get('selection') or {}).get('kind') == 'products':
                 hints.pop('selection', None)
+            # Older turns could also save a later customer correction as the
+            # price-list query while this spurious product lookup was failing.
+            last_answer = next((str(item.get('content') or '') for item in reversed(history)
+                                if item.get('role') == 'assistant'), '')
+            latest_user = next((str(item.get('content') or '').strip() for item in reversed(history)
+                                if item.get('role') == 'user'), '')
+            if (not payload.get('pricelist_id') and facts.get('pricelist_query')
+                    and hints.get('pricelist_lookup_pending')
+                    and hints.get('pricelist_query') == latest_user
+                    and last_answer.startswith('Không tìm thấy ')
+                    and repr(numbered_customer[2].strip()) in last_answer):
+                hints['pricelist_query'] = facts['pricelist_query']
+                hints.pop('pricelist_label', None)
         if not payload.get('validity_date') and expiry:
             payload['validity_date'] = expiry
         if not hints.get('customer_query') and customer and not payload.get('partner_id'):
@@ -445,6 +462,7 @@ async def _collect(params, context):
         prior = None
     else:
         draft = copy.deepcopy(previous)
+        recover_pending_multiline_facts(draft, session(context).get('history') or [])
         if (turn.selected_id and (draft.get('quotation_hints', {}).get('selection') or {}).get('kind') == 'pricelists'):
             recover_pending_multiline_facts(draft, session(context).get('history') or [])
     payload = draft['quotation_data']
