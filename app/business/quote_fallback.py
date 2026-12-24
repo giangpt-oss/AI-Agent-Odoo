@@ -115,12 +115,14 @@ def numeric_customer_artifact(draft):
 
 
 def _quantity(token):
-    value = plain(token).strip()
-    return int(value) if value.isdigit() else NUMBER_WORDS.get(value)
+    from app.business.quote_schema import parse_positive_int_quantity
+    return parse_positive_int_quantity(token)
 
 
 def _product_lines(clause):
     norm, offsets = normalized_with_map(clause)
+    if re.fullmatch(r'\s*\d+\s+(?:ngay|days?)\s*', norm.strip()):
+        return []
     if re.search(r'\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b', norm):
         return []
     amount = r'(?:\d+|' + '|'.join(NUMBER_WORDS) + r')'
@@ -169,7 +171,7 @@ def _multiline_facts(clauses, draft, facts):
     # A different unlabelled row beginning with digits may be a customer name;
     # never split that number into a product quantity just because it is first.
     paired_products = {index - 1 for index, row in enumerate(clauses) if index > 0
-                       and re.fullmatch(r'(?:so luong|sl)\s*:?\s*\d+', plain(row).strip())}
+                       and re.fullmatch(r'(?:so luong|sl)\s*:?\s*-?\d+(?:[.,]\d+)*', plain(row).strip())}
     numeric_customer_rows = [index for index, row in enumerate(clauses)
                              if paired_products and index not in paired_products
                              and re.match(r'^\d+\s+\S', row)
@@ -202,22 +204,61 @@ def _multiline_facts(clauses, draft, facts):
             continue  # explicit_customer_name already preserves the original text
         if re.match(r'^(?:(?:ngay\s+)?het han|dieu khoan|thanh toan|tra tien|hieu luc)\b', norm):
             continue
-        direct_lines = _product_lines(row)
-        if direct_lines:
-            product_rows.extend(direct_lines)
-            waiting_product = None
-            continue
         labelled_product = re.fullmatch(r'(?:san pham|hang hoa)\s*:\s*(.+)', norm)
         if labelled_product:
             waiting_product = row.split(':', 1)[1].strip()
             continue
-        quantity = re.fullmatch(r'(?:so luong|sl)\s*:?\s*(\d+)', norm)
-        if quantity:
+        blank_quantity = re.fullmatch(r'(?:so luong|sl)\s*:?\s*', norm)
+        if blank_quantity:
+            if not waiting_product and free_rows and (
+                facts.get('customer_query') or len(free_rows) >= 2
+            ):
+                waiting_product = free_rows.pop()
             if waiting_product:
-                product_rows.append((waiting_product, int(quantity[1])))
+                product_rows.append((waiting_product, None))
+                waiting_product = None
+            continue
+        quantity = re.fullmatch(r'(?:so luong|sl)\s*:?\s*(-?\d+(?:[.,]\d+)*)', norm)
+        if quantity:
+            qval = _quantity(quantity[1])
+            if qval is None:
+                prod_for_bad = waiting_product or (free_rows.pop() if free_rows else None)
+                facts.setdefault('invalid_quantities', []).append({'raw': quantity[1], 'product_query': prod_for_bad})
+                waiting_product = None
+                continue
+            if waiting_product:
+                product_rows.append((waiting_product, qval))
                 waiting_product = None
             elif free_rows:
-                product_rows.append((free_rows.pop(), int(quantity[1])))
+                product_rows.append((free_rows.pop(), qval))
+            continue
+        # Handle bare numeric row (e.g. '1,5', '0', '-2') immediately following a product row
+        if re.fullmatch(r'-?\d+(?:[.,]\d+)*', norm) and (waiting_product or len(free_rows) >= 2):
+            qval = _quantity(norm)
+            if qval is None:
+                prod_for_bad = waiting_product or free_rows.pop()
+                facts.setdefault('invalid_quantities', []).append({'raw': norm, 'product_query': prod_for_bad})
+                waiting_product = None
+                continue
+            if waiting_product:
+                product_rows.append((waiting_product, qval))
+                waiting_product = None
+            else:
+                product_rows.append((free_rows.pop(), qval))
+            continue
+        # Handle "Product: qty" multiline rows BEFORE _product_lines so 'Ghế nhựa: 1,5' isn't parsed as qty=1
+        kv_qty = re.fullmatch(r'([^:]+):\s*(-?\d+(?:[.,]\d+)*)(?:\s+' + UNITS + r')?', row.strip())
+        if kv_qty and not re.search(r'\b(?:khach|bang gia|ngay|het han|thanh toan|han|gia|don gia|chiet khau|so dien thoai|sdt|id|so luong|sl)\b', plain(kv_qty[1])):
+            qval = _quantity(kv_qty[2])
+            if qval is None:
+                facts.setdefault('invalid_quantities', []).append({'raw': kv_qty[2], 'product_query': kv_qty[1].strip()})
+            else:
+                product_rows.append((kv_qty[1].strip(), qval))
+            continue
+        direct_lines = _product_lines(row)
+        if direct_lines:
+            product_rows.extend(direct_lines)
+            waiting_product = None
             continue
         free_rows.append(row.strip())
     if waiting_product:
@@ -227,10 +268,30 @@ def _multiline_facts(clauses, draft, facts):
             {'line_index': index, 'product_query': name, **({'quantity': amount} if amount is not None else {})}
             for index, (name, amount) in enumerate(product_rows, 1)
         ]
+    # Keep an unquantified product instead of dropping it. In a multiline
+    # quote the first free row is the customer and subsequent free rows are
+    # product names; quantity must be asked for explicitly later.
+    known_customer = bool(
+        facts.get('customer_query')
+        or (draft.get('quotation_data') or {}).get('partner_id')
+        or (draft.get('quotation_hints') or {}).get('customer_query')
+    )
+    if not product_rows and (len(free_rows) >= 2 or (known_customer and free_rows)):
+        product_start = 0 if known_customer else 1
+        if not known_customer and not facts.get('customer_query'):
+            facts['customer_query'] = free_rows[0]
+        facts['line_updates'] = [
+            {'line_index': index, 'product_query': name}
+            for index, name in enumerate(free_rows[product_start:], 1)
+        ]
+        free_rows = []
     if len(free_rows) == 1:
         candidate = free_rows[0]
         current = facts.get('customer_query')
-        if not current or plain(candidate).endswith(plain(current)):
+        if not current or (
+            not re.search(r'\b(?:tao|lap|len|soan)\s+(?:mot\s+|1\s+)?bao\s+gia\b', plain(candidate))
+            and plain(candidate).endswith(plain(current))
+        ):
             facts['customer_query'] = candidate
 
 
@@ -326,12 +387,12 @@ def _extract_anchor_segmented(original: str, draft: dict, today=None) -> dict | 
             tags.append(('payment_term', pt_val))
             anchor_count += 1
             continue
-        # 4. Standalone quantity anchor (bare positive number or "SL: N" / "số lượng N")
-        m_qty = re.fullmatch(r'(?:(?:so\s+luong|sl)\s*(?:la|:)?\s*)?(\d+(?:[.,]\d+)?)(?:\s+' + UNITS + r')?', c_norm)
+        # 4. Standalone quantity anchor (bare positive integer or "SL: N" / "số lượng N")
+        m_qty = re.fullmatch(r'(?:(?:so\s+luong|sl)\s*(?:la|:)?\s*)?(\d+(?:[.,]\d+)*)(?:\s+' + UNITS + r')?', c_norm)
         if m_qty:
-            qnum = float(m_qty[1].replace(',', '.'))
-            if qnum > 0:
-                tags.append(('quantity', int(qnum) if qnum.is_integer() else qnum))
+            qnum = _quantity(m_qty[1])
+            if qnum is not None:
+                tags.append(('quantity', qnum))
                 anchor_count += 1
                 continue
         tags.append(('other', chunk))
@@ -528,14 +589,14 @@ def _extract_inline_anchored(original: str, draft: dict, today=None) -> dict | N
         # Trailing bare quantity or "sl N" / "so luong N" on a product segment
         seg_norm, seg_off = normalized_with_map(seg_clean)
         m_tail_qty = re.search(
-            r'\s+(?:(?:so\s+luong|sl)\s*:?\s*)?(\d+(?:[.,]\d+)?)(?:\s+' + UNITS + r')?$',
+            r'\s+(?:(?:so\s+luong|sl)\s*:?\s*)?(\d+(?:[.,]\d+)*)(?:\s+' + UNITS + r')?$',
             seg_norm,
         )
         if m_tail_qty and m_tail_qty.start() > 0:
-            qnum = float(m_tail_qty[1].replace(',', '.'))
+            qnum = _quantity(m_tail_qty[1])
             prod_part = original_slice(seg_clean, seg_off, 0, m_tail_qty.start()).strip(' ,;:-')
-            if prod_part and qnum > 0:
-                product_rows.append((prod_part, int(qnum) if qnum.is_integer() else qnum))
+            if prod_part and qnum is not None:
+                product_rows.append((prod_part, qnum))
                 continue
         customer_candidates.append(seg_clean)
 
@@ -599,7 +660,7 @@ def extract(text, draft=None, session=None, today=None, strict=False):
     if pre_term:
         facts['payment_term_query'] = pre_term
         working_original = rest_after_term
-    clauses = [part.strip() for part in re.split(r'[,;\n]+', working_original) if part.strip()]
+    clauses = [part.strip() for part in re.split(r'(?:[;\n]|(?<!\d),|,(?!\d))+', working_original) if part.strip()]
     lines = []
     unknown = False
     labelled_customer = explicit_customer_name(original)
@@ -639,6 +700,14 @@ def extract(text, draft=None, session=None, today=None, strict=False):
         )
         if immediate_term:
             facts['payment_term_query'] = 'Thanh toán ngay'
+            continue
+        # A plain ``30 ngày`` on its own is not a product/quantity row.
+        # With an expiry anchor it is an existing payment-term shorthand;
+        # otherwise keep it unclassified rather than saving product "ngày".
+        bare_days = re.fullmatch(r'(\d+)\s+ngay', normalized)
+        if bare_days:
+            if facts.get('validity_date') or data.get('validity_date'):
+                facts.setdefault('payment_term_query', f'{bare_days[1]} ngày')
             continue
         term = re.search(
             r'\b(?:dieu khoan\s+)?(?:thanh toan|tt)(?:\s+trong|\s+sau|\s+la|\s*:)?\s*(\d+)\s*(?:ngay|days?|d)\b'

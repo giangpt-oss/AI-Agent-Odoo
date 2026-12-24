@@ -257,9 +257,27 @@ def _setup_quotation_turn_runtime(monkeypatch, tmp_path, *, two_stage: bool, per
         )
         return await internal.handle_telegram_turn(req, None)
 
+    from tests.quote_preview_fixture import make_valid_preview
+    from app.services.executor_handlers import confirmation as conf_handler_mod
+
+    preview_holder = {"enabled": True, "override": None}
+
+    async def fake_biz_request(context, method, path, payload=None, **kw):
+        if method == "POST" and path == "quotations/preview":
+            if not preview_holder["enabled"]:
+                raise TimeoutError("Gateway preview timeout")
+            if preview_holder["override"] is not None:
+                return preview_holder["override"]
+            return make_valid_preview((payload or {}).get("payload") or {})
+        return {"status": "error", "message": f"Unexpected {method} {path}"}
+
+    from app.business import client as biz_client_mod
+    monkeypatch.setattr(biz_client_mod, "request", fake_biz_request)
+
     return SimpleNamespace(
         turns=turns, store=store, confirmations=confirmations, write_spy=write_spy,
         identity=identity, draft=draft, cid=cid, preview=preview, send=send, owner_key=owner_key,
+        preview_holder=preview_holder,
     )
 
 
@@ -339,6 +357,15 @@ async def test_quotation_button_checks_version_scope_replay_and_explicit_id(
     assert "phiên bản" in stale_reply.messages[0].lower() or "hiệu lực" in stale_reply.messages[0].lower()
 
     # 2. Issue fresh confirmation for v2 and test wrong chat / wrong binding / forged delivery.
+    from tests.quote_preview_fixture import make_valid_preview
+    v2_preview = make_valid_preview(v2_draft["quotation_data"])
+    v2_draft = env.store.set_active_draft(
+        "test", 1, 7, "link",
+        {**v2_draft, "quotation_hints": {**(v2_draft.get("quotation_hints") or {}), "preview_pricing": v2_preview, "preview_digest": v2_preview["preview_digest"]}},
+        database="db",
+        expected_version=v2_draft["version"],
+        expected_draft_id=v2_draft["draft_id"],
+    )
     cid_v2, _ = env.confirmations.create_confirmation(
         user_id=1, chat_id=7, telegram_binding_id="link",
         action="sales.quotation.create",
@@ -460,3 +487,24 @@ async def test_quotation_button_checks_version_scope_replay_and_explicit_id(
     await env.send("click-valid-cancel", f"/cancel {cid_cancel}", event=cancel_btn)
     assert env.write_spy.await_count == writes_before_cancel
     assert env.confirmations.get_confirmation(cid_cancel)["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_quotation_confirm_stops_before_create_when_gateway_preview_unreachable(monkeypatch, tmp_path):
+    from app.services.confirmation_service import ConfirmationPreview
+
+    env = _setup_quotation_turn_runtime(monkeypatch, tmp_path, two_stage=True)
+    env.preview_holder["enabled"] = False
+    await env.send("probe-scope-down", "trạng thái báo giá")
+    scope = env.turns.get_turn_record("probe-scope-down")["cache_scope"]
+    env.turns.record_turn_start("preview-down", 1, 7, 7, "link", "h-down")
+    env.turns.record_turn_completed("preview-down", [ConfirmationPreview("preview down", env.cid)], scope)
+
+    btn = dict(
+        command="confirm", target=env.cid, actor_id=7, chat_id=7, message_id=201,
+        binding_id="link", event_id="ev-down", source_request_id="preview-down", expires_at=time.time() + 60,
+    )
+    reply = await env.send("click-preview-down", f"/confirm {env.cid}", event=btn)
+    assert env.write_spy.await_count == 0
+    assert "chưa" in reply.messages[0].lower() or "không thể" in reply.messages[0].lower()
+    assert env.confirmations.get_confirmation(env.cid)["status"] == "failed"

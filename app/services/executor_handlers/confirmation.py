@@ -174,6 +174,67 @@ class ConfirmationHandler:
             if not context.owner_key or conf_data.get("owner_key") != context.owner_key:
                 self.confirmation_service.mark_failed(conf_id, "Chủ sở hữu nháp không hợp lệ.", execution_token=exec_token)
                 return ["Chủ sở hữu báo giá không khớp."]
+            # Confirm-time fail-closed pricing & drift check bound to the quotation draft.
+            if conf_data.get("draft_id"):
+                _q_sess = self.conversation_history_store.get_session(
+                    tenant=context.tenant,
+                    user_id=context.user_id,
+                    chat_id=chat_id,
+                    binding_id=binding_id,
+                    database=context.database,
+                )
+                _q_draft = (_q_sess or {}).get("active_draft") or {}
+                from app.business.workflow import pending_question_prompt
+                _pending_q = pending_question_prompt(_q_draft) if _q_draft.get("draft_id") == conf_data.get("draft_id") else None
+                if _pending_q:
+                    self.confirmation_service.mark_failed(
+                        conf_id,
+                        f"Báo giá còn câu hỏi chưa được trả lời: {_pending_q}",
+                        execution_token=exec_token,
+                    )
+                    return [f"⚠️ {_pending_q} Tôi chưa tạo báo giá."]
+                _expected_digest = (_q_draft.get("quotation_hints") or {}).get("preview_digest")
+                if _q_draft.get("draft_id") == conf_data.get("draft_id") and (_expected_digest or (arguments.get("lines") or [])):
+                    from app.business.client import request as biz_request
+                    from app.business.quote_collector import save as save_quote_draft
+                    from app.business.workflow import quote_confirmation, validate_preview_result
+                    from app.services.confirmation_service import ConfirmationPreview
+                    import copy as _copy
+
+                    try:
+                        _recheck = await biz_request(context, "POST", "quotations/preview", {"payload": arguments})
+                    except Exception:
+                        _recheck = None
+                    _ok_recheck, _recheck_err = validate_preview_result(_recheck, arguments)
+                    if not _ok_recheck:
+                        self.confirmation_service.mark_failed(
+                            conf_id,
+                            _recheck_err or "Không xác minh được giá từ Odoo tại thời điểm xác nhận.",
+                            execution_token=exec_token,
+                        )
+                        return [f"⚠️ {_recheck_err} Tôi chưa tạo báo giá."]
+                    _new_digest = _recheck["preview_digest"]
+                    if not _expected_digest or _new_digest != _expected_digest:
+                        self.confirmation_service.mark_failed(
+                            conf_id,
+                            "Giá hoặc tổng tiền trên Odoo đã thay đổi so với bản xem trước.",
+                            execution_token=exec_token,
+                        )
+                        _updated = _copy.deepcopy(_q_draft)
+                        _uhints = _updated.setdefault("quotation_hints", {})
+                        _uhints["preview_pricing"] = _recheck
+                        _uhints["preview_digest"] = _new_digest
+                        _saved = save_quote_draft(context, _updated, _q_draft)
+                        if not _saved:
+                            return ["⚠️ Giá trên Odoo vừa thay đổi và bản nháp cũng vừa được cập nhật. Vui lòng xem lại báo giá trước khi xác nhận."]
+                        _, _new_preview = quote_confirmation(context, _saved)
+                        if isinstance(_new_preview, ConfirmationPreview):
+                            return [ConfirmationPreview(
+                                "⚠️ Giá trên Odoo vừa thay đổi so với bản xem trước trước đó. Vui lòng kiểm tra và xác nhận bản mới.\n" + str(_new_preview),
+                                _new_preview.confirmation_id,
+                                _new_preview.button_labels,
+                            )]
+                        return ["⚠️ Giá trên Odoo vừa thay đổi so với bản xem trước. Vui lòng xem lại và xác nhận bản mới.\n" + str(_new_preview)]
 
         # 3. Xử lý Gateway Action qua Cổng Gateway với dispatch bền vững
         if not op_id:
@@ -213,6 +274,11 @@ class ConfirmationHandler:
         from app.business.operations import CHATTER_ACTIONS, PURCHASE_FLOW_ACTIONS, QUOTE_FLOW_ACTIONS, STOCK_FLOW_ACTIONS
         call_timeout = max(1.0, min(50.0 if norm_action in QUOTE_FLOW_ACTIONS | CHATTER_ACTIONS | PURCHASE_FLOW_ACTIONS | STOCK_FLOW_ACTIONS else 14.0, remaining_time - 1.0))
 
+        exec_arguments = arguments
+        if norm_action == "sales.quotation.create":
+            _snap_preview = (conf_data.get("target_snapshot") or {}).get("_confirmed_preview") if isinstance(conf_data.get("target_snapshot"), dict) else None
+            if isinstance(_snap_preview, dict):
+                exec_arguments = {**arguments, "_confirmed_preview": _snap_preview}
         try:
             gw_res = await self.gateway_client.execute_action(
                 user_id=context.user_id,
@@ -221,7 +287,7 @@ class ConfirmationHandler:
                 chat_id=chat_id,
                 telegram_binding_id=binding_id,
                 action=action,
-                arguments=arguments,
+                arguments=exec_arguments,
                 timeout=call_timeout,
                 **pin,
             )

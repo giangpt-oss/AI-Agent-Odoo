@@ -256,6 +256,10 @@ async def edit_quote(params: dict, context) -> list[str]:
             line["price_confirmed"] = False
         for field in ("partner_invoice_id", "partner_shipping_id", "pricelist_id", "currency_id", "payment_term_id", "fiscal_position_id"):
             payload.pop(field, None)
+    if incoming.get("pricelist_id") and payload.get("pricelist_id") and incoming["pricelist_id"] != payload["pricelist_id"]:
+        for line in payload.get("lines", []):
+            for field in ("price_unit", "price_confirmed", "use_catalog_price"):
+                line.pop(field, None)
     changes = incoming.pop("lines", None)
     lines = payload.setdefault("lines", [])
     if "line_index" in params and (isinstance(params["line_index"], bool) or not isinstance(params["line_index"], int)):
@@ -272,6 +276,12 @@ async def edit_quote(params: dict, context) -> list[str]:
             if len(changes) != 1 or not 1 <= params["line_index"] <= len(lines):
                 return ["Khi chọn số thứ tự dòng, hãy sửa đúng một dòng hiện có."]
         for index, change in enumerate(changes):
+            if "quantity" in change and change["quantity"] is not None:
+                from app.business.quote_schema import parse_positive_int_quantity
+                parsed_q = parse_positive_int_quantity(change["quantity"])
+                if parsed_q is None:
+                    return ["Số lượng phải là số nguyên dương (ví dụ: 10, 1.000, 2.500; không nhận số thập phân hay 0)."]
+                change["quantity"] = parsed_q
             line_index = int(params.get("line_index", index + 1)) - 1
             previous = lines[line_index] if action != "add_line" and 0 <= line_index < len(lines) else {}
             if change.get("product_id") and change["product_id"] != previous.get("product_id"):
@@ -357,9 +367,12 @@ def quote_confirmation(context, draft):
     from app.business.quote_collector import quote_details
 
     text = 'Trạng thái: Chờ xác nhận tạo báo giá.\n' + quote_details(draft)
+    preview_pricing = (draft.get('quotation_hints') or {}).get('preview_pricing')
+    target_snap = {'_confirmed_preview': preview_pricing} if isinstance(preview_pricing, dict) else None
     return confirmation_service.create_confirmation(user_id=context.user_id,
         chat_id=context.chat_id, telegram_binding_id=context.telegram_binding_id or 'default',
         action='sales.quotation.create', arguments=draft['quotation_data'], preview_text=text,
+        target_snapshot=target_snap,
         owner_key=context.owner_key, draft_id=draft['draft_id'], draft_version=draft['version'],
         telegram_user_id=context.telegram_user_id)
 
@@ -408,18 +421,127 @@ def quote_corrections(draft, confirmation):
     return {**details, 'missing_fields': outstanding}
 
 
+def validate_preview_result(preview_res: Any, payload: dict[str, Any]) -> tuple[bool, str]:
+    """Fail-closed validation of Gateway POST quotations/preview response.
+
+    Distinguishes valid numeric 0 from missing/None/boolean/error data.
+    """
+    import math
+
+    if not isinstance(preview_res, dict):
+        return False, 'Chưa nhận được kết quả tính giá từ Odoo. Nháp vẫn được giữ nguyên; vui lòng thử lại.'
+    status = preview_res.get('status')
+    if status in ('PERMISSION_DENIED',) or preview_res.get('http_status') == 403:
+        msg = str(preview_res.get('message') or 'Tài khoản không có quyền xem trước hoặc sửa đơn giá trên Odoo.')
+        return False, f'Odoo từ chối quyền truy cập: {msg} Nháp vẫn được giữ nguyên.'
+    if preview_res.get('http_status') == 429:
+        return False, 'Odoo đang giới hạn truy vấn. Nháp vẫn được giữ nguyên; vui lòng chờ rồi thử lại.'
+    if status in ('error', 'failed', 'SERVICE_ERROR') or preview_res.get('http_status') in (400, 502, 503, 504):
+        msg = str(preview_res.get('message') or 'Không thể kết nối hoặc tính giá trên Odoo.')
+        return False, f'Chưa tính được báo giá từ Odoo: {msg} Nháp vẫn được giữ nguyên.'
+    if status != 'ready' or preview_res.get('pricing_incomplete') is not False:
+        return False, 'Chưa tính đủ giá, thuế hoặc tổng tiền từ Odoo. Nháp vẫn được giữ nguyên; chưa thể xác nhận bản xem trước.'
+    if preview_res.get('uncomputed_lines'):
+        return False, 'Có dòng hàng chưa tính được giá từ Odoo. Nháp vẫn được giữ nguyên; chưa thể xác nhận bản xem trước.'
+    if not isinstance(preview_res.get('preview_digest'), str) or not preview_res['preview_digest'].strip():
+        return False, 'Thiếu mã đối chiếu bản xem trước (preview_digest) từ Odoo. Chưa thể xác nhận.'
+    cur_id = preview_res.get('currency_id')
+    if isinstance(cur_id, bool) or not isinstance(cur_id, int) or cur_id <= 0 or not str(preview_res.get('currency_label') or '').strip():
+        return False, 'Thiếu thông tin tiền tệ từ Odoo. Nháp vẫn được giữ nguyên; chưa thể xác nhận.'
+
+    def _is_num(value: Any, *, non_negative: bool = False) -> bool:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        if not math.isfinite(float(value)):
+            return False
+        return float(value) >= 0.0 if non_negative else True
+
+    for total_key in ('amount_untaxed', 'amount_tax', 'amount_total'):
+        if not _is_num(preview_res.get(total_key)):
+            return False, 'Odoo chưa trả đầy đủ tiền trước thuế, thuế và tổng tiền. Nháp vẫn được giữ nguyên; chưa thể xác nhận.'
+
+    req_lines = payload.get('lines') or []
+    p_lines = preview_res.get('lines')
+    if not req_lines or not isinstance(p_lines, list) or len(p_lines) != len(req_lines):
+        return False, 'Danh sách dòng hàng từ bản xem trước Odoo không khớp với nháp hiện tại. Chưa thể xác nhận.'
+
+    for idx, (req_line, p_line) in enumerate(zip(req_lines, p_lines), 1):
+        if not isinstance(p_line, dict):
+            return False, f'Dòng {idx}: dữ liệu giá từ Odoo không hợp lệ. Chưa thể xác nhận.'
+        if p_line.get('product_id') != req_line.get('product_id'):
+            return False, f'Dòng {idx}: sản phẩm tính giá không khớp với nháp hiện tại. Chưa thể xác nhận.'
+        if not _is_num(p_line.get('quantity'), non_negative=True) or float(p_line['quantity']) != float(req_line.get('quantity') or 0):
+            return False, f'Dòng {idx}: số lượng tính giá không khớp với nháp hiện tại. Chưa thể xác nhận.'
+        if p_line.get('price_source') not in ('manual', 'odoo_pricelist'):
+            return False, f'Dòng {idx}: thiếu nguồn đơn giá từ Odoo. Chưa thể xác nhận.'
+        if not _is_num(p_line.get('price_unit'), non_negative=True):
+            return False, f'Dòng {idx}: thiếu đơn giá hợp lệ từ Odoo. Chưa thể xác nhận.'
+        if req_line.get('price_unit') is not None and float(p_line['price_unit']) != float(req_line['price_unit']):
+            return False, f'Dòng {idx}: đơn giá trên Odoo khác với đơn giá đã nhập tay. Vui lòng xem lại.'
+        if not isinstance(p_line.get('tax_ids'), list):
+            return False, f'Dòng {idx}: thiếu kết quả tính thuế từ Odoo. Chưa thể xác nhận.'
+        for lk in ('price_subtotal', 'price_tax', 'price_total'):
+            if not _is_num(p_line.get(lk)):
+                return False, f'Dòng {idx}: thiếu thành tiền/thuế từ Odoo. Chưa thể xác nhận.'
+
+    return True, ''
+
+
 async def resume_quote(context, draft, confirmation):
     corrections = quote_corrections(draft, confirmation)
     if corrections is None:
         return None
     if corrections['missing_fields']:
         return [missing_prompt(corrections)]
-    draft, sale_error = await resolve_quote_salesperson(context, draft)
-    if sale_error:
-        return [sale_error]
-    # Changed arguments require a new decision even when Odoo only asked for missing fields.
-    _, preview = quote_confirmation(context, draft)
-    return [preview]
+    # Route through prepare() so fail-closed preview & digest checks always run before issuing a button.
+    return await prepare(context)
+
+
+def pending_question_prompt(draft: dict | None) -> str | None:
+    """Return the unresolved question blocking quotation confirmation, or None if clear."""
+    if not isinstance(draft, dict):
+        return None
+    hints = draft.get('quotation_hints') or {}
+    if hints.get('unclassified_product_candidate'):
+        text = hints['unclassified_product_candidate'].get('text') or ''
+        return f'Thông tin ‘{text}’ trước đó chỉ là bảng giá, đúng không? Trả lời Có hoặc Không.'
+    pending_zero_list = hints.get('pending_zero_prices')
+    if isinstance(pending_zero_list, list) and pending_zero_list:
+        pz = pending_zero_list[0]
+        idx = pz.get('line_index')
+        lbl = pz.get('product_label') or f'dòng {idx}'
+        qty = pz.get('quantity')
+        qty_s = f'{int(qty) if isinstance(qty, (int, float)) and float(qty).is_integer() else qty} ' if qty else ''
+        more = f' (còn {len(pending_zero_list) - 1} dòng giá 0 đồng khác chờ xác nhận)' if len(pending_zero_list) > 1 else ''
+        return f'Đang chờ bạn xác nhận đơn giá 0 đồng cho {qty_s}{lbl} ở dòng {idx}{more} (bấm Áp dụng 0 đồng hoặc Nhập lại giá).'
+    if isinstance(hints.get('pending_zero_price'), dict) and hints['pending_zero_price'].get('token'):
+        pz = hints['pending_zero_price']
+        idx = pz.get('line_index')
+        lbl = pz.get('product_label') or f'dòng {idx}'
+        qty = pz.get('quantity')
+        qty_s = f'{int(qty) if isinstance(qty, (int, float)) and float(qty).is_integer() else qty} ' if qty else ''
+        return f'Đang chờ bạn xác nhận đơn giá 0 đồng cho {qty_s}{lbl} ở dòng {idx} (bấm Áp dụng 0 đồng hoặc Nhập lại giá).'
+    if isinstance(hints.get('pending_price_input'), dict) and hints['pending_price_input'].get('line_index'):
+        pi = hints['pending_price_input']
+        idx = pi.get('line_index')
+        opts = f" ({pi['options_text']})" if pi.get('options_text') else ''
+        old_p = pi.get('old_price_unit')
+        keep_hint = (
+            f" Hoặc trả lời “thôi giữ nguyên” để giữ giá cũ {int(old_p):,}đ.".replace(',', '.')
+            if isinstance(old_p, (int, float)) and not isinstance(old_p, bool) and old_p >= 0
+            else ''
+        )
+        return f'Đang chờ bạn chốt đơn giá{opts} cho dòng {idx}.{keep_hint}'
+    if isinstance(hints.get('pending_price_choice'), dict) and hints['pending_price_choice'].get('price_unit') is not None:
+        return 'Đang chờ bạn chọn đúng dòng hàng cần áp dụng đơn giá (ví dụ: “dòng 1” hoặc “dòng 2”).'
+    bad_qtys = hints.get('pending_invalid_quantities')
+    if isinstance(bad_qtys, list) and bad_qtys:
+        details = '; '.join(
+            f"“{item['product_query']}” ({item['raw']})" if item.get('product_query') else f"({item.get('raw')})"
+            for item in bad_qtys
+        )
+        return f'Số lượng chưa hợp lệ cho: {details}. Chỉ nhận số nguyên dương; vui lòng nhập lại số lượng.'
+    return None
 
 
 async def prepare(context, status_only=False) -> list[str]:
@@ -434,6 +556,14 @@ async def prepare(context, status_only=False) -> list[str]:
     draft = session(context).get('active_draft') or {}
     if draft.get('draft_type') != 'quotation':
         return ['Chưa có nháp báo giá. Bạn muốn lập báo giá cho khách hàng nào?']
+    pending_q = pending_question_prompt(draft)
+    if pending_q:
+        confirmation_service.cancel_pending_draft_confirmations(
+            user_id=context.user_id, chat_id=context.chat_id,
+            telegram_binding_id=context.telegram_binding_id or 'default', draft_id=draft['draft_id'],
+        )
+        from app.business.quote_collector import quote_details
+        return [f'{pending_q}\n\n{quote_details(draft, only_filled=True)}']
     latest = latest_quote_confirmation(context, draft)
     if latest:
         if (latest['status'] == 'pending' and latest['draft_version'] == draft['version']
@@ -463,8 +593,43 @@ async def prepare(context, status_only=False) -> list[str]:
         return [state_prompt(draft)]
     if payload.get('partner_id') and not payload.get('pricelist_id') and not draft.get('quotation_hints', {}).get('pricelist_query'):
         return [await ask_pricelist(context, draft)]
-    if not payload.get('partner_id') or not payload.get('pricelist_id') or not payload.get('validity_date') or not payload.get('payment_term_id') or draft.get('quotation_hints', {}).get('pricelist_lookup_pending') or not payload.get('lines') or any(not line.get('product_id') or not line.get('quantity') for line in payload['lines']):
+    if not payload.get('partner_id') or not payload.get('pricelist_id') or draft.get('quotation_hints', {}).get('pricelist_lookup_pending') or not payload.get('lines') or any(not line.get('product_id') or not line.get('quantity') for line in payload['lines']):
         return [state_prompt(draft)]
+    # Fail-closed unsaved Odoo form preview & computed pricing check (no confirmation on error/incomplete data).
+    try:
+        preview_res = await request(context, 'POST', 'quotations/preview', {'payload': payload})
+    except Exception:
+        return ['Chưa kết nối được dịch vụ tính giá Odoo. Nháp vẫn được giữ nguyên; chưa thể xác nhận. Vui lòng thử lại.']
+    ok_preview, preview_err = validate_preview_result(preview_res, payload)
+    if not ok_preview:
+        confirmation_service.cancel_pending_draft_confirmations(
+            user_id=context.user_id, chat_id=context.chat_id,
+            telegram_binding_id=context.telegram_binding_id or 'default', draft_id=draft['draft_id'],
+        )
+        return [preview_err]
+    updated = copy.deepcopy(draft)
+    udata = updated['quotation_data']
+    uhints = updated.setdefault('quotation_hints', {})
+    if not udata.get('validity_date') and preview_res.get('validity_date'):
+        udata['validity_date'] = preview_res['validity_date']
+    if not udata.get('payment_term_id') and preview_res.get('payment_term_id'):
+        udata['payment_term_id'] = preview_res['payment_term_id']
+    if preview_res.get('payment_term_label') and not uhints.get('payment_term_label'):
+        uhints['payment_term_label'] = preview_res['payment_term_label']
+    if preview_res.get('pricelist_label') and not uhints.get('pricelist_label'):
+        uhints['pricelist_label'] = preview_res['pricelist_label']
+    uhints['preview_pricing'] = preview_res
+    uhints['preview_digest'] = preview_res['preview_digest']
+    replaced_notice = bool(uhints.pop('manual_prices_replaced', False))
+    uhints.pop('pricelist_switched', None)
+    from app.business.quote_collector import save as save_draft
+    saved_draft = save_draft(context, updated, draft)
+    if saved_draft:
+        draft = saved_draft
+        payload = draft['quotation_data']
+    if not payload.get('validity_date') or not payload.get('payment_term_id'):
+        return [state_prompt(draft)]
+    notice_prefix = 'Đã đổi bảng giá và tính lại toàn bộ dòng theo bảng mới (đơn giá nhập tay trước đó đã được thay thế).\n' if replaced_notice else ''
     from app.business.quote_optional import default_signature, ensure as ensure_optional, hydrate_defaults
     draft, sale_error = await resolve_quote_salesperson(context, draft)
     if sale_error:
@@ -484,10 +649,14 @@ async def prepare(context, status_only=False) -> list[str]:
         draft, default_error = await hydrate_defaults(context, draft, remote)
         if default_error:
             return [default_error]
-    optional_prompt = await ensure_optional(context, draft)
-    if optional_prompt is not None:
-        return [optional_prompt]
+    # Skip automatic optional menu when all required info is complete; keep explicit reopen via action='show'.
+    if (draft.get('quotation_hints') or {}).get('optional', {}).get('phase') in ('menu', 'asking', 'summary'):
+        optional_prompt = await ensure_optional(context, draft)
+        if optional_prompt is not None:
+            return [optional_prompt]
     if len(json.dumps(payload, ensure_ascii=False)) > 150000:
         return ['Nháp báo giá quá dài. Hãy giảm số dòng hoặc rút ngắn ghi chú.']
     _, preview = quote_confirmation(context, draft)
+    if notice_prefix and isinstance(preview, ConfirmationPreview):
+        return [ConfirmationPreview(notice_prefix + str(preview), preview.confirmation_id, preview.button_labels)]
     return [preview]

@@ -572,7 +572,7 @@ async def handle_telegram_turn(
                 turn_deadline = turn_start_time + turn_budget
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
         is_quote_interaction = (
-            req.text.startswith(('/quote_edit ', '/quote_approve ', '/quote_grant ', '/quote_feedback ', '/quote_reject '))
+            req.text.startswith(('/quote_edit ', '/quote_approve ', '/quote_grant ', '/quote_feedback ', '/quote_reject ', '/quote_accept_diff ', '/quote_recheck '))
             or (session_ctx.get('pending_clarification') or {}).get('kind') in
             ('saved_quote_edit', 'saved_quote_select', 'quote_role_select',
              'quote_feedback_select', 'quote_approval_feedback')

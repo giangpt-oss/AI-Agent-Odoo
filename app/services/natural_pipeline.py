@@ -1289,6 +1289,56 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
         local_facts = extract_local_quote(text, active, session_context, today=today)
         pending = pending_field(session_context, active)
         safe_non_creation = non_creation_intent(text)
+        # Explicit, locally parsed money/quantity facts are already validated
+        # against the original user text. Do not let a semantic model reinterpret
+        # an amount as a quantity (or silently drop the price) on this path.
+        from app.business.quote_local import interpret as interpret_quote_local
+        try:
+            deterministic_turn = interpret_quote_local(text, active, session_context)
+        except Exception:
+            deterministic_turn = None
+        if (deterministic_turn
+                and (
+                    deterministic_turn.get('action') in (
+                        'ambiguous_price_value', 'keep_old_price', 'keep_unchanged',
+                        'invalid_date', 'unknown_price_product', 'invalid_price',
+                    )
+                    or deterministic_turn.get('line_operation') in ('add', 'replace', 'delete')
+                    or (
+                        deterministic_turn.get('action') in ('update', 'invalid_quantity', 'ambiguous_price_line')
+                        and (
+                            deterministic_turn.get('price_unit') is not None
+                            or deterministic_turn.get('tax_ids') is not None
+                            or deterministic_turn.get('payment_term_query') is not None
+                            or deterministic_turn.get('validity_date') is not None
+                            or deterministic_turn.get('pricelist_query') is not None
+                            or (deterministic_turn.get('customer_query') is not None and active.get('draft_type') == 'quotation')
+                            or deterministic_turn.get('line_index_explicit')
+                        )
+                    )
+                    or (
+                        deterministic_turn.get('action') == 'update'
+                        and deterministic_turn.get('quantity') is not None
+                        and active.get('draft_type') == 'quotation'
+                        and (active.get('quotation_hints') or {}).get('pending_price_input')
+                    )
+                )):
+            line_count = len((active.get('quotation_data') or {}).get('lines') or [])
+            if (line_count > 1 and deterministic_turn.get('quantity') is not None
+                    and deterministic_turn.get('line_operation') not in ('add', 'delete', 'replace')
+                    and not deterministic_turn.get('product_query')
+                    and not deterministic_turn.get('line_index_explicit')
+                    and not deterministic_turn.get('line_updates')):
+                return IntentAnalysisResult(
+                    intent_type=IntentType.CLARIFY,
+                    clarification_prompt='Bạn muốn đổi số lượng của sản phẩm nào? Tôi đã giữ nguyên nháp hiện tại.',
+                )
+            validated = QuoteTurn.model_validate(deterministic_turn)
+            return IntentAnalysisResult(
+                intent_type=IntentType.READ,
+                tool_name='sales.quotation.collect',
+                parameters=validated.model_dump(exclude_none=True),
+            )
         from app.business.quote_local import requests_fresh_quote, requests_new_quote
         if (active.get('draft_type') == 'quotation' and local_facts and local_facts.get('customer_query')
                 and requests_new_quote(text) and active.get('quotation_data', {}).get('partner_id')
@@ -1631,6 +1681,48 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                     turn.pricelist_query = local_facts['pricelist_query']
                 if local_facts.get('customer_query') and not turn.customer_query:
                     turn.customer_query = local_facts['customer_query']
+            # P0-01: Ground unit prices against the user's original text.
+            # Never allow AI to invent price_unit=0 (free goods!) when user stated e.g. "200000 đồng",
+            # and never flip a negative price into a positive price.
+            from app.business.quote_schema import explicit_zero_price_in_text
+            user_explicit_zero = explicit_zero_price_in_text(text)
+            local_price_turn = None
+            try:
+                local_price_turn = local_quote_interpret(text, active, session_context)
+            except Exception:
+                local_price_turn = None
+            if local_price_turn and local_price_turn.get('action') == 'invalid_price':
+                return IntentAnalysisResult(
+                    intent_type=IntentType.READ,
+                    tool_name='sales.quotation.collect',
+                    parameters=QuoteTurn.model_validate(local_price_turn).model_dump(exclude_none=True),
+                )
+            if turn.price_unit == 0 and not user_explicit_zero:
+                turn.price_unit = None
+                turn.price_confirmed = None
+            for ln in (turn.line_updates or []):
+                if ln.price_unit == 0 and not user_explicit_zero:
+                    ln.price_unit = None
+                    ln.price_confirmed = None
+            if (local_price_turn and local_price_turn.get('action') == 'update'
+                    and local_price_turn.get('price_unit') is not None
+                    and local_price_turn['price_unit'] > 0):
+                exact_p = float(local_price_turn['price_unit'])
+                if turn.price_unit is not None and turn.price_unit != exact_p:
+                    turn.price_unit = exact_p
+                    turn.price_confirmed = True
+                for ln in (turn.line_updates or []):
+                    if ln.price_unit is not None and ln.price_unit != exact_p:
+                        ln.price_unit = exact_p
+                        ln.price_confirmed = True
+
+            # P1-05: Preserve invalid_quantities parsed from the user's message alongside LLM output.
+            if local_facts and local_facts.get('invalid_quantities'):
+                from app.business.quote_schema import InvalidQuantityItem
+                turn.invalid_quantities = [
+                    InvalidQuantityItem.model_validate(item) for item in local_facts['invalid_quantities']
+                ]
+
             return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='sales.quotation.collect', parameters=turn.model_dump(exclude_none=True))
         except Exception as exc:
             logger.warning('Quotation semantic extraction failed: %s code=%s', type(exc).__name__, getattr(exc, 'code', None))
@@ -1655,7 +1747,14 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                 session_context['_route_meta'] = {
                     **(session_context.get('_route_meta') or {}), 'fallback_used': True,
                 }
-                validated = QuoteTurn.model_validate(local_facts)
+                safe_local = dict(local_facts)
+                if safe_local.get('invalid_quantities'):
+                    from app.business.quote_schema import InvalidQuantityItem
+                    safe_local['invalid_quantities'] = [
+                        item if isinstance(item, InvalidQuantityItem) else InvalidQuantityItem.model_validate(item)
+                        for item in safe_local['invalid_quantities']
+                    ]
+                validated = QuoteTurn.model_validate(safe_local)
                 return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='sales.quotation.collect',
                                             parameters=validated.model_dump(exclude_none=True))
             if getattr(exc, 'code', None) == 429:

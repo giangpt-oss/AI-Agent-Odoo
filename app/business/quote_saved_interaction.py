@@ -62,9 +62,9 @@ _LINE_NUMBER = re.compile(r'(?<![\w-])(?:\d+(?:[.,]\d+)*|mot|hai|ba|bon|nam|sau|
 
 def _line_number(raw, *, quantity):
     if quantity:
-        word = _number(raw)
-        if word is not None:
-            return word if word > 0 else None
+        from app.business.quote_schema import parse_positive_int_quantity
+        parsed = parse_positive_int_quantity(raw)
+        return float(parsed) if parsed is not None else None
     value = raw
     if '.' in value and ',' in value:
         return None
@@ -78,7 +78,7 @@ def _line_number(raw, *, quantity):
         number = float(value)
     except ValueError:
         return None
-    return number if math.isfinite(number) and (number > 0 if quantity else number >= 0) else None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
 def _requested_line_values(text, lines):
@@ -189,7 +189,15 @@ async def handle(text, context, session, store, pipeline):
     grant = re.fullmatch(r'/quote_grant\s+(' + TOKEN + r')', text)
     reject = re.fullmatch(r'/quote_reject\s+(' + TOKEN + r')', text)
     feedback = re.fullmatch(r'/quote_feedback\s+(' + TOKEN + r')', text)
+    accept_diff = re.fullmatch(r'/quote_accept_diff\s+(' + TOKEN + r')', text)
+    recheck = re.fullmatch(r'/quote_recheck\s+(' + TOKEN + r')', text)
     waiting = session.get('pending_clarification') or {}
+    if accept_diff:
+        res = await request(context, 'POST', 'quotations/reconciliation-accept', {'token': accept_diff[1]})
+        return [res.get('message') or 'Chưa xử lý được xác nhận chênh lệch. Hãy kiểm tra lại PDF hiện hành.']
+    if recheck:
+        res = await request(context, 'POST', 'quotations/reconciliation-recheck', {'token': recheck[1]})
+        return [res.get('message') or 'Chưa đọc lại được báo giá từ Odoo. Vui lòng thử lại sau.']
     if (waiting.get('kind') == 'quote_approval_feedback' and (edit or approve or grant or reject)
             and not (feedback and feedback[1] == waiting.get('token'))):
         return [f"Bạn đang nhập góp ý cho báo giá {waiting['name']}. Gửi góp ý hoặc nhắn 'hủy' trước khi dùng nút khác."]

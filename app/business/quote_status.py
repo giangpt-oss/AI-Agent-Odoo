@@ -13,7 +13,15 @@ def result_message(result):
         currency = result.get('currency_id') or []
         unit = currency[1] if isinstance(currency, list) and len(currency) > 1 else ''
         text += f"\nTổng tiền: {result['amount_total']} {unit}."
-    if result.get('verification') == 'check_required':
+    if result.get('reconciliation_status') == 'mismatch' and result.get('reconciliation_diffs'):
+        text += '\n⚠️ Phát hiện chênh lệch giữa bản đã xác nhận và báo giá Odoo vừa tạo:'
+        for item in result['reconciliation_diffs']:
+            delta_str = f" ({item['delta']})" if item.get('delta') else ''
+            text += f"\n• {item.get('label')}: {item.get('expected')} → {item.get('actual')}{delta_str}"
+        text += '\nĐã tạm khóa gửi duyệt cho đến khi bạn chấp nhận bản Odoo hoặc chỉnh sửa xong.'
+    elif result.get('reconciliation_status') == 'check_pending':
+        text += '\nChưa đọc lại được báo giá từ Odoo để đối chiếu. Đã tạm khóa gửi duyệt.'
+    elif result.get('verification') == 'check_required':
         text += '\nCần kiểm tra chênh lệch với bản xem trước trước khi sử dụng.'
     approval = result.get('approval')
     if approval:

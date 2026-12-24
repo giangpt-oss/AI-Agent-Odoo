@@ -83,6 +83,10 @@ def quote_api(tmp_path, monkeypatch):
 
     monkeypatch.setattr(quote_collector, "request", lookup)
     async def salesperson(ctx, method, path, params=None):
+        if path == "quotations/preview":
+            assert method == "POST"
+            from tests.quote_preview_fixture import make_valid_preview
+            return make_valid_preview((params or {}).get("payload"))
         if path == "quotations/optional-defaults":
             assert method == "GET"
             return {"items": {}}
@@ -125,8 +129,8 @@ def test_multiline_quote_and_numbered_pricelist_survive_telegram_turns(quote_api
     initial = send("tạo giúp mình một báo giá mới", 0)
     assert draft() and draft()["draft_type"] == "quotation", initial
     first = send(MESSAGE, 1)
-    for group in ("BÁN HÀNG", "GIAO HÀNG", "XUẤT HÓA ĐƠN", "THEO DÕI"):
-        assert group in first
+    assert "Chờ xác nhận tạo báo giá" in first
+    assert "Mặc định (VND)" in first
     before = draft()
     assert before["quotation_data"] == {
         "optional_fields": {"user_id": 100},
@@ -139,8 +143,8 @@ def test_multiline_quote_and_numbered_pricelist_survive_telegram_turns(quote_api
 def test_fresh_quote_with_all_facts_in_same_telegram_turn(quote_api):
     send, draft, _ = quote_api
     response = send(ONE_SHOT, 40)
-    for group in ("BÁN HÀNG", "GIAO HÀNG", "XUẤT HÓA ĐƠN", "THEO DÕI"):
-        assert group in response
+    assert "Chờ xác nhận tạo báo giá" in response
+    assert "KH thương mại (VND)" in response
     saved = draft()
     assert saved['quotation_data'] == {
         'optional_fields': {'user_id': 100},
@@ -153,16 +157,22 @@ def test_fresh_quote_with_all_facts_in_same_telegram_turn(quote_api):
 
 def test_optional_skip_button_reaches_confirmation_with_new_labels(quote_api):
     send, draft, _ = quote_api
-    menu = send(ONE_SHOT, 601)
+    # Direct completion now skips the automatic optional menu straight to preview/confirmation.
+    direct = send(ONE_SHOT, 601)
+    assert 'Chờ xác nhận tạo báo giá' in direct
+    assert send.last_response['confirmation_labels']['0'] == ['Tạo báo giá này', 'Huỷ tạo báo giá']
+    assert send.last_response['confirmation_buttons']['0'].startswith('c_')
+    # Explicitly reopening the optional menu still shows Bỏ qua button and returns to confirmation.
+    menu = send('xem báo giá', 602)
     assert 'Bỏ qua' in menu and 'tiếp tục' in menu
     button = send.last_response['inline_buttons']['0'][0][0]
     assert button['text'] == 'Bỏ qua' and button['callback_data'].startswith('qskip:')
-    preview = send('/quote_skip ' + button['callback_data'].split(':', 1)[1], 602)
+    preview = send('/quote_skip ' + button['callback_data'].split(':', 1)[1], 603)
     assert 'Chờ xác nhận tạo báo giá' in preview
     assert send.last_response['confirmation_labels']['0'] == ['Tạo báo giá này', 'Huỷ tạo báo giá']
     assert send.last_response['confirmation_buttons']['0'].startswith('c_')
     assert draft()['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 2}]
-    stale = send('/quote_skip ' + button['callback_data'].split(':', 1)[1], 603)
+    stale = send('/quote_skip ' + button['callback_data'].split(':', 1)[1], 604)
     assert 'đã cũ' in stale
 
 
@@ -170,7 +180,7 @@ def test_split_creation_and_facts_in_two_telegram_turns(quote_api):
     send, draft, _ = quote_api
     assert 'Thông tin cần bổ sung:\n- Tên khách hàng: ' in send('tạo giúp mình một báo giá mới', 41)
     response = send(ONE_SHOT.split('\n', 1)[1], 42)
-    assert 'BÁN HÀNG' in response
+    assert 'Chờ xác nhận tạo báo giá' in response
     assert draft()['quotation_data']['validity_date'] == '2026-12-23'
     assert draft()['quotation_data']['partner_id'] == 11
 
@@ -185,7 +195,7 @@ def test_new_quote_replaces_old_draft_without_inheriting_old_facts(quote_api):
     store.set_active_draft('https://odoo.invalid', 100, 100, 'test-binding', previous,
                            database='test')
     response = send(ONE_SHOT, 43)
-    assert 'BÁN HÀNG' in response
+    assert 'Chờ xác nhận tạo báo giá' in response
     saved = draft()
     assert saved['draft_id'] != 'old'
     assert saved['quotation_data']['partner_id'] == 11
@@ -232,7 +242,7 @@ def test_unlabelled_customer_name_starting_with_khach_is_kept_whole():
 def test_new_quote_fact_order_and_labels_through_telegram(quote_api, message):
     send, draft, _ = quote_api
     response = send(message, 44)
-    assert 'BÁN HÀNG' in response
+    assert 'Chờ xác nhận tạo báo giá' in response
     data = draft()['quotation_data']
     assert data['partner_id'] == 11 and data['validity_date'] == '2026-12-23'
     assert data['pricelist_id'] == 2 and data['payment_term_id'] == 1
@@ -277,14 +287,35 @@ def test_new_quote_unresolved_customer_keeps_query_and_other_facts(quote_api, mo
          {'line_index': 1, 'product_query': 'Ghế nhựa', 'quantity': 2}]},
 ])
 def test_one_shot_quote_model_success_full_or_partial(quote_api, monkeypatch, model_data):
+    """P2: ENABLE_TWO_STAGE_ROUTER=true performs 2 distinct calls:
+    1. TurnRouter.route() expecting RouteDecision (routing intent mode)
+    2. _dispatch_quote_turn() expecting QuoteTurn (typed slot extraction)
+    """
     send, draft, _ = quote_api
-    model = AsyncMock(return_value=json.dumps(model_data, ensure_ascii=False))
-    monkeypatch.setattr(natural_pipeline.natural_pipeline, '_call_gemini_raw', model)
+    counts = {'router': 0, 'extract': 0}
+
+    async def schema_aware_model(prompt, response_schema=None, **kwargs):
+        is_router = (
+            (isinstance(response_schema, dict) and response_schema.get('title') == 'RouteDecision')
+            or getattr(response_schema, '__name__', '') == 'RouteDecision'
+        )
+        if is_router:
+            counts['router'] += 1
+            return json.dumps({
+                'mode': 'prepare_write',
+                'confidence': 0.95,
+                'normalized_text': 'tạo báo giá mới',
+                'domains': ['quotation'],
+            }, ensure_ascii=False)
+        counts['extract'] += 1
+        return json.dumps(model_data, ensure_ascii=False)
+
+    monkeypatch.setattr(natural_pipeline.natural_pipeline, '_call_gemini_raw', AsyncMock(side_effect=schema_aware_model))
     response = send(ONE_SHOT, 46)
-    assert 'BÁN HÀNG' in response
+    assert 'Chờ xác nhận tạo báo giá' in response
     assert draft()['quotation_data']['partner_id'] == 11
     assert draft()['quotation_data']['validity_date'] == '2026-12-23'
-    assert model.await_count == 1
+    assert counts == {'router': 1, 'extract': 1}
 
 
 @pytest.mark.parametrize("price,expected_id", [
@@ -295,7 +326,7 @@ def test_named_pricelist_is_selected_from_odoo_catalogue(quote_api, price, expec
     send, draft, _ = quote_api
     send("tạo giúp mình một báo giá mới", 0)
     response = send(MESSAGE.replace("mặc định", price), 1)
-    assert "BÁN HÀNG" in response
+    assert "Chờ xác nhận tạo báo giá" in response
     assert "Bạn muốn chọn bảng giá" not in response
     assert draft()["quotation_data"]["pricelist_id"] == expected_id
     assert draft()["quotation_data"]["lines"] == [{"product_id": 22, "quantity": 2}]
@@ -311,7 +342,7 @@ def test_missing_pricelist_still_asks_and_number_only_selects_it(quote_api):
     assert before["lines"] == [{"product_id": 22, "quantity": 2}]
     second = send("1", 2)
     after = draft()["quotation_data"]
-    assert "BÁN HÀNG" in second
+    assert "Chờ xác nhận tạo báo giá" in second
     assert after["pricelist_id"] == 1
     assert after["lines"] == before["lines"]
     assert after["payment_term_id"] == before["payment_term_id"]
@@ -369,8 +400,7 @@ def test_preview_payload_uses_verified_pricelist_id_without_writing_odoo(quote_a
 
     monkeypatch.setattr(workflow.confirmation_service, "create_confirmation", capture)
     send("tạo giúp mình một báo giá mới", 0)
-    send(MESSAGE.replace("mặc định", "Default"), 1)
-    preview = send("0", 2)
+    preview = send(MESSAGE.replace("mặc định", "Default"), 1)
     assert "Chờ xác nhận tạo báo giá" in preview
     assert captured[-1]["action"] == "sales.quotation.create"
     assert captured[-1]["arguments"]["pricelist_id"] == 9
@@ -462,7 +492,7 @@ def test_old_pending_draft_recovers_original_facts_and_displayed_order(quote_api
     assert data["pricelist_id"] == 1  # first displayed ID, even if cache order changed
     assert data["payment_term_id"] == 19
     assert data["lines"] == [{"product_id": 22, "quantity": 2}]
-    assert "BÁN HÀNG" in response and "THEO DÕI" in response
+    assert "Chờ xác nhận tạo báo giá" in response
 
 
 def test_unmatched_product_keeps_user_facts_pending(quote_api, monkeypatch):
@@ -495,7 +525,7 @@ def test_partial_successful_model_output_is_completed_from_user_text(quote_api, 
     )
     send("tạo giúp mình một báo giá mới", 0)
     first = send(MESSAGE, 1)
-    assert "BÁN HÀNG" in first
+    assert "Chờ xác nhận tạo báo giá" in first
     data = draft()["quotation_data"]
     assert data["pricelist_id"] == 1
     assert data["payment_term_id"] == 19
@@ -520,8 +550,308 @@ def test_old_draft_after_pricelist_selection_recovers_on_show(quote_api):
     store.append_turn(*scope, "assistant", "Cần bổ sung: điều khoản thanh toán, sản phẩm và số lượng.", database="test")
 
     response = send("xem báo giá", 101)
-    assert "BÁN HÀNG" in response and "THEO DÕI" in response
+    assert "Chờ xác nhận tạo báo giá" in response
     data = draft()["quotation_data"]
     assert data["partner_id"] == 11 and data["pricelist_id"] == 1
     assert data["validity_date"] == "2026-12-23" and data["payment_term_id"] == 19
     assert data["lines"] == [{"product_id": 22, "quantity": 2}]
+
+
+# ---------------------------------------------------------------------------
+# 12 end-to-end Telegram-turn context regression tests (01–12)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("reply_price,expected_price", [
+    ("150.000đ", 150_000.0),
+    ("150000", 150_000.0),
+    ("12 triệu", 12_000_000.0),
+    ("200000 đồng", 200_000.0),
+    ("đơn giá 150.000đ", 150_000.0),
+])
+def test_context_01_to_05_retry_zero_price_then_enter_new_price(quote_api, reply_price, expected_price):
+    send, draft, _ = quote_api
+    # Establish complete 2-chair draft with pricelist selected.
+    send("tạo giúp mình một báo giá mới", 699)
+    first = send(MESSAGE, 700)
+    assert "Chờ xác nhận tạo báo giá" in first
+    # User requests 0 đồng -> asks separately with Áp dụng 0 đồng / Nhập lại giá.
+    ask = send("Đơn giá ghế nhựa 0 đồng", 701)
+    assert "0 đồng" in ask
+    buttons = send.last_response["inline_buttons"]["0"][0]
+    retry_cb = buttons[1]["callback_data"]
+    assert buttons[1]["text"] == "Nhập lại giá" and retry_cb.startswith("qzno:")
+    # Click "Nhập lại giá" via verified Telegram callback.
+    prompt = send("/quote_zero_retry " + retry_cb.split(":", 1)[1], 702)
+    assert "đơn giá mới" in prompt.lower()
+    # Now reply with bare/prefixed price text -> updates line 1 price, keeps 2 chairs & pricelist!
+    after = send(reply_price, 703)
+    assert "Chờ xác nhận tạo báo giá" in after
+    data = draft()["quotation_data"]
+    assert data["pricelist_id"] == 1
+    assert data["lines"] == [{"product_id": 22, "quantity": 2, "price_unit": expected_price, "price_confirmed": True, "use_catalog_price": False}] or (
+        data["lines"][0]["product_id"] == 22
+        and data["lines"][0]["quantity"] == 2
+        and data["lines"][0]["price_unit"] == expected_price
+    )
+
+
+def test_context_06_select_pricelist_with_zero_price_then_apply(quote_api):
+    send, draft, _ = quote_api
+    send("tạo giúp mình một báo giá mới", 709)
+    ask_pl = send(MESSAGE.replace("mặc định\n", ""), 710)
+    assert "1. Mặc định (VND)" in ask_pl
+    ask_zero = send("Chọn Mặc định, đơn giá ghế nhựa 0 đồng", 711)
+    assert "0 đồng" in ask_zero
+    # Pricelist MUST already be verified & saved even while waiting on zero-price confirmation!
+    assert draft()["quotation_data"]["pricelist_id"] == 1
+    assert draft()["quotation_data"]["lines"] == [{"product_id": 22, "quantity": 2}]
+    ok_cb = send.last_response["inline_buttons"]["0"][0][0]["callback_data"]
+    assert ok_cb.startswith("qzok:")
+    done = send("/quote_zero_ok " + ok_cb.split(":", 1)[1], 712)
+    assert "Chờ xác nhận tạo báo giá" in done
+    data = draft()["quotation_data"]
+    assert data["pricelist_id"] == 1
+    assert data["lines"][0]["product_id"] == 22
+    assert data["lines"][0]["quantity"] == 2
+    assert data["lines"][0]["price_unit"] == 0.0
+    assert data["lines"][0]["price_confirmed"] is True
+
+
+def test_context_07_select_pricelist_with_zero_price_then_retry_150k(quote_api):
+    send, draft, _ = quote_api
+    send("tạo giúp mình một báo giá mới", 719)
+    send(MESSAGE.replace("mặc định\n", ""), 720)
+    ask_zero = send("Chọn Mặc định, đơn giá ghế nhựa 0 đồng", 721)
+    assert "0 đồng" in ask_zero
+    assert draft()["quotation_data"]["pricelist_id"] == 1
+    retry_cb = send.last_response["inline_buttons"]["0"][0][1]["callback_data"]
+    send("/quote_zero_retry " + retry_cb.split(":", 1)[1], 722)
+    done = send("150.000đ", 723)
+    assert "Chờ xác nhận tạo báo giá" in done
+    data = draft()["quotation_data"]
+    assert data["pricelist_id"] == 1
+    assert data["lines"][0]["product_id"] == 22
+    assert data["lines"][0]["quantity"] == 2
+    assert data["lines"][0]["price_unit"] == 150_000.0
+
+
+def test_context_08_select_pricelist_with_150k_control(quote_api):
+    send, draft, _ = quote_api
+    send("tạo giúp mình một báo giá mới", 729)
+    send(MESSAGE.replace("mặc định\n", ""), 730)
+    done = send("Chọn Mặc định, đơn giá ghế nhựa 150.000đ", 731)
+    assert "Chờ xác nhận tạo báo giá" in done
+    data = draft()["quotation_data"]
+    assert data["pricelist_id"] == 1
+    assert data["lines"][0]["product_id"] == 22
+    assert data["lines"][0]["quantity"] == 2
+    assert data["lines"][0]["price_unit"] == 150_000.0
+
+
+@pytest.mark.parametrize("bad_qty", ["1,5", "0", "-2"])
+def test_context_09_to_11_multiline_invalid_qty_then_fix_to_5(quote_api, bad_qty):
+    send, draft, _ = quote_api
+    send("tạo giúp mình một báo giá mới", 739)
+    msg = f"{CUSTOMER}\nmặc định\n23/12/2026\n30 ngày\nGhế nhựa\nsố lượng {bad_qty}"
+    reply = send(msg, 740)
+    assert "số lượng" in reply.lower() and bad_qty in reply
+    mid = draft()["quotation_data"]
+    assert mid["partner_id"] == 11
+    assert mid["pricelist_id"] == 1
+    assert mid["validity_date"] == "2026-12-23"
+    assert mid["payment_term_id"] == 19
+    assert not any(ln.get("quantity") in (1.5, 0, -2) for ln in (mid.get("lines") or []))
+    # User only fixes the quantity to 5.
+    done = send("5", 741)
+    assert "Chờ xác nhận tạo báo giá" in done
+    data = draft()["quotation_data"]
+    assert data["partner_id"] == 11
+    assert data["pricelist_id"] == 1
+    assert data["validity_date"] == "2026-12-23"
+    assert data["payment_term_id"] == 19
+    assert data["lines"] == [{"product_id": 22, "quantity": 5}]
+
+
+def test_context_12_multiline_valid_qty_5_control(quote_api):
+    send, draft, _ = quote_api
+    send("tạo giúp mình một báo giá mới", 749)
+    msg = f"{CUSTOMER}\nmặc định\n23/12/2026\n30 ngày\nGhế nhựa\nsố lượng 5"
+    done = send(msg, 750)
+    assert "Chờ xác nhận tạo báo giá" in done
+    data = draft()["quotation_data"]
+    assert data["partner_id"] == 11
+    assert data["pricelist_id"] == 1
+    assert data["validity_date"] == "2026-12-23"
+    assert data["payment_term_id"] == 19
+    assert data["lines"] == [{"product_id": 22, "quantity": 5}]
+
+
+@pytest.mark.parametrize('quantity_row', ['', '\nSố lượng:'])
+def test_missing_quantity_keeps_all_quote_facts_then_adds_quantity_once(quote_api, quantity_row):
+    send, draft, _ = quote_api
+    send('tạo giúp mình một báo giá mới', 801)
+    details = (
+        f'{CUSTOMER}\nMặc định\n23/12/2026\n30 ngày\nGhế nhựa{quantity_row}'
+    )
+    reply = send(details, 802)
+    mid = draft()
+    assert mid['quotation_data']['partner_id'] == 11
+    assert mid['quotation_data']['pricelist_id'] == 1
+    assert mid['quotation_data']['validity_date'] == '2026-12-23'
+    assert mid['quotation_data']['payment_term_id'] == 19
+    assert mid['quotation_data']['lines'] == [{'product_id': 22}]
+    assert 'số lượng' in reply.casefold()
+    assert 'Ghế nhựa' in reply
+
+    final = send('5 cái nhé', 803)
+    after = draft()
+    assert 'Chờ xác nhận tạo báo giá' in final
+    assert after['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 5}]
+    assert after['quotation_data']['partner_id'] == 11
+    assert after['quotation_data']['pricelist_id'] == 1
+    assert after['quotation_data']['validity_date'] == '2026-12-23'
+    assert after['quotation_data']['payment_term_id'] == 19
+
+
+@pytest.mark.parametrize('message', [
+    '150k nhé, lấy 5 cái',
+    '5 cái thôi, giá 150k',
+])
+def test_one_turn_applies_explicit_price_and_quantity_together(quote_api, message):
+    send, draft, _ = quote_api
+    send('tạo giúp mình một báo giá mới', 811)
+    send(MESSAGE, 812)
+    reply = send(message, 813)
+    data = draft()['quotation_data']
+    assert 'Chờ xác nhận tạo báo giá' in reply
+    assert data['lines'] == [{
+        'product_id': 22, 'quantity': 5, 'price_unit': 150_000.0,
+        'price_confirmed': True,
+    }]
+
+
+@pytest.mark.parametrize('model_reply', [
+    {'action': 'update', 'quantity': 150},
+    {'action': 'update', 'price_unit': 0, 'price_confirmed': True},
+    {'action': 'other'},
+])
+def test_explicit_price_reply_wins_over_wrong_model_or_fallback(quote_api, monkeypatch, model_reply):
+    send, draft, _ = quote_api
+    send('tạo giúp mình một báo giá mới', 821)
+    send(MESSAGE, 822)
+    monkeypatch.setattr(
+        natural_pipeline.natural_pipeline, '_call_gemini_raw',
+        AsyncMock(return_value=json.dumps(model_reply, ensure_ascii=False)),
+    )
+    reply = send('150.000₫', 823)
+    data = draft()['quotation_data']
+    assert 'Chờ xác nhận tạo báo giá' in reply
+    assert data['lines'] == [{
+        'product_id': 22, 'quantity': 2, 'price_unit': 150_000.0,
+        'price_confirmed': True,
+    }]
+
+
+# ---------------------------------------------------------------------------
+# 6 required end-to-end Telegram scenarios from gemini-helium-sua-bao-gia.md
+# ---------------------------------------------------------------------------
+
+def test_plan_scenario_1_bare_unit_price_150k_keeps_2_chairs(quote_api):
+    send, draft, _ = quote_api
+    send('tạo giúp mình một báo giá mới', 901)
+    send(MESSAGE, 902)
+    reply = send('Đơn giá 150.000đ', 903)
+    assert 'Chờ xác nhận tạo báo giá' in reply
+    data = draft()['quotation_data']
+    assert data['lines'] == [{'product_id': 22, 'quantity': 2, 'price_unit': 150_000.0, 'price_confirmed': True}]
+    assert 'đơn' not in str(draft()['quotation_hints'].get('product_query_1', '')).lower() or 'ghế' in str(draft()['quotation_hints'].get('product_query_1', '')).lower()
+
+
+def test_plan_scenario_2_zero_price_apply_and_retry_150k_nhe(quote_api):
+    send, draft, _ = quote_api
+    send('tạo giúp mình một báo giá mới', 911)
+    send(MESSAGE, 912)
+    ask = send('Đơn giá 0 đồng', 913)
+    btns = send.last_response['inline_buttons']['0'][0]
+    assert btns[0]['text'] == 'Áp dụng 0 đồng' and btns[1]['text'] == 'Nhập lại giá'
+    assert '0 đồng' in ask
+    # Retry branch with polite suffix
+    send('/quote_zero_retry ' + btns[1]['callback_data'].split(':', 1)[1], 914)
+    done = send('150.000đ nhé', 915)
+    assert 'Chờ xác nhận tạo báo giá' in done
+    assert draft()['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 2, 'price_unit': 150_000.0, 'price_confirmed': True}]
+
+
+@pytest.mark.parametrize('utterance', [
+    'Cho mình giá 150k nhé, à tăng lên 5 cái luôn',
+    'Tăng lên 5 cái luôn, cho mình giá 150k nhé',
+])
+def test_plan_scenario_3_price_and_qty_both_orders_give_750k(quote_api, utterance):
+    send, draft, _ = quote_api
+    send('tạo giúp mình một báo giá mới', 921)
+    send(MESSAGE, 922)
+    reply = send(utterance, 923)
+    assert 'Chờ xác nhận tạo báo giá' in reply
+    assert draft()['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 5, 'price_unit': 150_000.0, 'price_confirmed': True}]
+    assert '750.000' in reply
+
+
+@pytest.mark.parametrize('amb_msg,followup,expected_price,expected_subtotal', [
+    ('Tăng lên 5 cái, giá 150k hay 160k nhỉ?', 'thôi giữ nguyên', 200_000.0, '1.000.000'),
+    ('5 cái, giá 150k hay 160k?', '160k', 160_000.0, '800.000'),
+])
+def test_plan_scenario_4_ambiguous_price_locks_old_button_and_resolves(quote_api, amb_msg, followup, expected_price, expected_subtotal):
+    send, draft, _ = quote_api
+    send('tạo giúp mình một báo giá mới', 931)
+    send(MESSAGE, 932)
+    old_preview = send('Đơn giá 200.000đ', 933)
+    assert 'Chờ xác nhận tạo báo giá' in old_preview
+    old_cid = send.last_response['confirmation_buttons']['0']
+
+    ask = send(amb_msg, 934)
+    assert '150k hay 160k' in ask
+    assert draft()['quotation_data']['lines'][0]['quantity'] == 5
+    assert draft()['quotation_data']['lines'][0]['price_unit'] == 200_000.0
+    # Old confirmation button MUST be cancelled/dead while question is pending!
+    assert workflow.confirmation_service.get_confirmation(old_cid)['status'] == 'cancelled'
+    # Asking to preview while pending MUST NOT issue a confirmation button!
+    blocked = send('xem báo giá', 935)
+    assert 'Chờ xác nhận tạo báo giá' not in blocked
+    assert not send.last_response.get('confirmation_buttons')
+
+    resolved = send(followup, 936)
+    assert 'Chờ xác nhận tạo báo giá' in resolved
+    assert expected_subtotal in resolved
+    assert draft()['quotation_data']['lines'][0]['quantity'] == 5
+    assert draft()['quotation_data']['lines'][0]['price_unit'] == expected_price
+
+
+def test_plan_scenario_5_select_default_zero_price_5_chairs_in_one_turn(quote_api):
+    send, draft, _ = quote_api
+    send('tạo giúp mình một báo giá mới', 941)
+    send(MESSAGE.replace('mặc định\n', ''), 942)
+    ask = send('Chọn Mặc định, giá ghế 0 đồng, lấy 5 cái', 943)
+    assert '0 đồng' in ask and '5 ' in ask
+    assert draft()['quotation_data']['pricelist_id'] == 1
+    assert draft()['quotation_data']['lines'][0]['quantity'] == 5
+    ok_cb = send.last_response['inline_buttons']['0'][0][0]['callback_data']
+    assert ok_cb.startswith('qzok:')
+    done = send('/quote_zero_ok ' + ok_cb.split(':', 1)[1], 944)
+    assert 'Chờ xác nhận tạo báo giá' in done
+    assert draft()['quotation_data']['pricelist_id'] == 1
+    assert draft()['quotation_data']['lines'][0]['quantity'] == 5
+    assert draft()['quotation_data']['lines'][0]['price_unit'] == 0.0
+
+
+def test_plan_scenario_6_price_150k_with_invalid_qty_1_5_then_fix_5(quote_api):
+    send, draft, _ = quote_api
+    send('tạo giúp mình một báo giá mới', 951)
+    send(MESSAGE, 952)
+    reply = send('Giá 150k, số lượng 1,5', 953)
+    assert '1,5' in reply and '150.000' in reply
+    assert not send.last_response.get('confirmation_buttons')
+    assert draft()['quotation_data']['lines'][0]['price_unit'] == 150_000.0
+    assert draft()['quotation_data']['lines'][0]['quantity'] == 2  # invalid 1,5 never saved
+    done = send('5', 954)
+    assert 'Chờ xác nhận tạo báo giá' in done
+    assert draft()['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 5, 'price_unit': 150_000.0, 'price_confirmed': True, 'use_catalog_price': False}]

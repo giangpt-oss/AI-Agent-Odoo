@@ -79,7 +79,7 @@ def allows(intent, registry, session, *, read_only=False):
 
 
 BUTTON_COMMAND = re.compile(
-    r"/(confirm|cancel|(?:purchase|quote)_(?:edit|approve|grant|feedback|reject)|quote_skip)"
+    r"/(confirm|cancel|(?:purchase|quote)_(?:edit|approve|grant|feedback|reject)|quote_skip|quote_zero_ok|quote_zero_retry|quote_accept_diff|quote_recheck)"
     r"(?:@\w+)?(?:\s+(\S+))?", re.I
 )
 
@@ -108,7 +108,7 @@ def bind_decision(req, context, session, button_only):
                 verb = "cancel" if m_explicit.group(1).casefold() == "hủy" else "confirm"
                 session["_decision"] = (verb, m_explicit.group(2))
                 return True
-        return not re.match(r"^/(?:quote|purchase)_(?:edit|approve|grant|feedback|reject|skip)\b", text, re.I)
+        return not re.match(r"^/(?:quote|purchase)_(?:edit|approve|grant|feedback|reject|skip|zero_ok|zero_retry|accept_diff|recheck)\b", text, re.I)
     raw_cmd, target = match.groups()
     cmd = raw_cmd.lower()
     if cmd in ("confirm", "cancel"):

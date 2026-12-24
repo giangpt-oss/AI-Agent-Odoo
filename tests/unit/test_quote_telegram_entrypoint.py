@@ -339,6 +339,10 @@ def optional_menu_turn(tmp_path, monkeypatch):
     monkeypatch.setattr(internal.gateway_client, 'resolve_identity', identity)
     calls = []
     async def odoo_read(ctx, method, path, params=None):
+        if path == 'quotations/preview':
+            assert method == 'POST'
+            from tests.quote_preview_fixture import make_valid_preview
+            return make_valid_preview((params or {}).get('payload'))
         calls.append((method, path))
         assert method == 'GET'
         if path == 'quotations/salesperson':
@@ -651,6 +655,10 @@ def test_menu_defaults_edit_skip_and_confirmation_payload_through_telegram(optio
     send, draft, seed, confirmations, calls = optional_menu_turn
     seed('menu')
     async def odoo_read(ctx, method, path, params=None):
+        if path == 'quotations/preview':
+            assert method == 'POST'
+            from tests.quote_preview_fixture import make_valid_preview
+            return make_valid_preview((params or {}).get('payload'))
         calls.append((method, path))
         assert method == 'GET'
         if path == 'quotations/salesperson':
@@ -762,6 +770,10 @@ def test_customer_retry_and_combined_facts_through_telegram_turn(tmp_path, monke
         return {'items': [rows[params['kind']]], 'exact_match_unique': True}
     monkeypatch.setattr(quote_collector, 'request', lookup)
     async def sale_defaults(ctx, method, path, params=None):
+        if path == 'quotations/preview':
+            assert method == 'POST'
+            from tests.quote_preview_fixture import make_valid_preview
+            return make_valid_preview((params or {}).get('payload'))
         assert method == 'GET'
         if path == 'quotations/salesperson':
             return {'id': ctx.odoo_uid, 'name': 'Sale'}
@@ -796,23 +808,22 @@ def test_customer_retry_and_combined_facts_through_telegram_turn(tmp_path, monke
     assert before['quotation_data']['validity_date'] == '2026-12-16'
     assert before['quotation_data']['payment_term_id'] == 19
     menu = send(5, 'thương mại nhé', chat=88)
-    assert 'Đã đủ thông tin bắt buộc' in str(menu)
+    assert 'Chờ xác nhận tạo báo giá' in str(menu)
     after = store.get_session('https://odoo.invalid', 42, 88, 'fixture', database='fixture')['active_draft']
     assert after['draft_id'] == before['draft_id']
     assert after['quotation_data']['pricelist_id'] == 33
     assert after['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 2}]
-    send(6, 'à lấy ba cái thôi', chat=88)
+    preview = send(6, 'à lấy ba cái thôi', chat=88)
     edited = store.get_session('https://odoo.invalid', 42, 88, 'fixture', database='fixture')['active_draft']
     assert edited['draft_id'] == before['draft_id']
     assert edited['quotation_data']['lines'] == [{'product_id': 22, 'quantity': 3}]
     assert edited['quotation_data']['partner_id'] == 11
     assert edited['quotation_data']['validity_date'] == '2026-12-16'
-    preview = send(7, '0', chat=88)
     assert 'Chờ xác nhận tạo báo giá' in str(preview)
     assert store.get_session('https://odoo.invalid', 42, 88, 'fixture', database='fixture')['active_draft']['quotation_data']['optional_fields'] == {'user_id': 5}
     send(8, prompt, chat=99)
     price = send(9, 'bệnh viện', chat=99)
-    assert 'Đã đủ thông tin bắt buộc' in str(price)
+    assert 'Chờ xác nhận tạo báo giá' in str(price)
     hospital = store.get_session('https://odoo.invalid', 42, 99, 'fixture', database='fixture')['active_draft']
     assert hospital['quotation_data']['pricelist_id'] == 3
     assert hospital['quotation_hints']['pricelist_label'] == 'KH bệnh viện (VND)'
