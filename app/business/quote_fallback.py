@@ -55,12 +55,32 @@ def pending_field(session, draft=None):
     return matched[0] if len(matched) == 1 else None
 
 
+_CUSTOMER_FIELD_BOUNDARY_RE = re.compile(
+    r',\s*(?=(?:so\s+luong|sl|bang\s*gia|bg|dieu\s+khoan|dktt|thanh\s+toan|tra\s+tien|'
+    r'het\s+han|ngay\s+het\s+han|hieu\s+luc|co\s+hieu\s+luc|don\s+gia|gia\b|thue\b|'
+    r'san\s+pham|sp\b|hang\s+hoa|mat\s+hang|giao\s+hang|ghi\s+chu|xuat\s+hoa\s+don)\b)',
+    re.I,
+)
+
+
+def _split_customer_and_tail(raw_text: str) -> tuple[str, str]:
+    """Keep '<org>, <contact>' intact while splitting off trailing quote field clauses."""
+    norm, offsets = normalized_with_map(raw_text)
+    m = _CUSTOMER_FIELD_BOUNDARY_RE.search(norm)
+    if m:
+        cust = raw_text[:offsets[m.start()]].strip(' ,;.!?')
+        tail = raw_text[offsets[m.start()] + 1:].strip(' ,;.!?')
+        return cust, tail
+    return raw_text.strip(' ,;.!?'), ''
+
+
 def explicit_customer_name(text):
     normalized, offsets = normalized_with_map(text)
-    match = re.search(r'\b(?:ten khach hang|khach hang|khach)\s*:\s*([^,;\n]+)', normalized)
+    match = re.search(r'\b(?:ten khach hang|khach hang|khach)(?:\s+la)?\s*:\s*([^;\n]+)', normalized)
     if not match:
         return None
-    value = original_slice(text, offsets, *match.span(1)).strip()
+    raw_val = original_slice(text, offsets, *match.span(1)).strip()
+    value, _tail = _split_customer_and_tail(raw_val)
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'", '“', '”'):
         value = value[1:-1].strip()
     return value or None
@@ -144,6 +164,13 @@ def _product_lines(clause):
     result = []
     if starts:
         for index, match in enumerate(starts):
+            tok_raw = match.group().split()[0]
+            orig_tok = original_slice(clause, offsets, match.start(), match.start() + len(tok_raw))
+            has_unit = bool(re.search(r'\b' + UNITS + r'\b', match.group()))
+            # Never confuse Vietnamese 'Nam' (South / proper name) with 'năm' (5) when no unit follows.
+            if tok_raw == 'nam' and orig_tok.casefold() == 'nam' and not has_unit:
+                continue
+            # Require 'mot'/'1' etc. to actually behave as a leading count, not a capitalized name word.
             end = starts[index + 1].start() if index + 1 < len(starts) else len(norm)
             product = original_slice(clause, offsets, match.end(), end)
             product = re.sub(r'\s+(?:và|va)\s*$', '', product, flags=re.I).strip()
@@ -248,7 +275,11 @@ def _multiline_facts(clauses, draft, facts):
             continue
         # Handle "Product: qty" multiline rows BEFORE _product_lines so 'Ghế nhựa: 1,5' isn't parsed as qty=1
         kv_qty = re.fullmatch(r'([^:]+):\s*(-?\d+(?:[.,]\d+)*)(?:\s+' + UNITS + r')?', row.strip())
-        if kv_qty and not re.search(r'\b(?:khach|bang gia|ngay|het han|thanh toan|han|gia|don gia|chiet khau|so dien thoai|sdt|id|so luong|sl)\b', plain(kv_qty[1])):
+        if (
+            kv_qty
+            and not re.search(r'\bmodel\s*$', plain(kv_qty[1]).strip())
+            and not re.search(r'\b(?:khach|bang gia|ngay|het han|thanh toan|han|gia|don gia|chiet khau|so dien thoai|sdt|id|so luong|sl)\b', plain(kv_qty[1]))
+        ):
             qval = _quantity(kv_qty[2])
             if qval is None:
                 facts.setdefault('invalid_quantities', []).append({'raw': kv_qty[2], 'product_query': kv_qty[1].strip()})
@@ -317,6 +348,300 @@ def _parse_date_value(norm_clause: str, *, allow_bare: bool) -> str | None:
         except ValueError:
             return None
     return None
+
+
+def _extract_multiline_anchored(original: str, draft: dict, today=None) -> dict | None:
+    """Parse multiline quotation messages preserving line boundaries and internal commas
+    inside customer names (e.g. '<org>, <contact>') and product names (e.g. '..., Model: SY-HR03E').
+    """
+    from app.business.quote_local import _extract_payment_term_phrase
+
+    if '\n' not in original:
+        return None
+    raw_lines = [line.strip() for line in re.split(r'\r?\n', original) if line.strip()]
+    if len(raw_lines) < 2:
+        return None
+
+    # Strip optional standalone creation header line or "Tạo báo giá cho <customer>" prefix.
+    lines_clean: list[str] = []
+    replace_customer: str | None = None
+    for idx, line in enumerate(raw_lines):
+        norm_l, off_l = normalized_with_map(line)
+        norm_l_flat = re.sub(r'\s+', ' ', norm_l).strip()
+        if idx == 0 and requests_fresh_quote(line):
+            m_lead_cho = re.match(r'^(?:' + ACTION + r'\s+)?(?:' + POLITE + r'\s+)*bao\s+gia\s+cho\s+(.+)$', norm_l)
+            if m_lead_cho:
+                rest = original_slice(line, off_l, *m_lead_cho.span(1)).strip()
+                if rest:
+                    lines_clean.append(rest)
+                continue
+            if re.fullmatch(r'(?:' + ACTION + r'\s+)?(?:' + POLITE + r'\s+)*(?:mot\s+|1\s+)?bao\s+gia(?:\s+moi)?(?:\s*:)?', norm_l_flat):
+                continue
+        if idx == 0:
+            m_rep = re.fullmatch(
+                r'(?:đổi|doi|sửa|sua|chuyển|chuyen|thay)\s+(?:khách\s+hàng|khach\s+hang|khách|khach)(?:\s+từ\s+.+?)?\s+(?:thành|thanh|sang|lên|len|là|la)\s+(.+?)(?:\s+(?:nhé|nha|ạ|đi))?',
+                line, re.I,
+            )
+            if m_rep:
+                replace_customer = m_rep.group(1).strip(' :,-.')
+                continue
+        lines_clean.append(line)
+
+    if not lines_clean:
+        return None
+
+    # Pass 1: recognize date, pricelist, explicit labels, quantities, and tax skips per line.
+    tags: list[tuple[str, object]] = []
+    has_date_anywhere = False
+    for line in lines_clean:
+        norm_l = re.sub(r'\s+', ' ', plain(line)).strip()
+        if re.fullmatch(r'(?:thue\s*(?:bo qua|khong tinh)|khong\s+(?:tinh\s+|ap\s+dung\s+)?thue)', norm_l):
+            tags.append(('no_tax', True))
+            continue
+        if requests_fresh_quote(line) and not re.search(r'\b(?:cho|khach|san pham)\b', norm_l):
+            tags.append(('skip', None))
+            continue
+        d_val = _parse_date_value(norm_l, allow_bare=True)
+        if d_val:
+            has_date_anywhere = True
+            tags.append(('date', d_val))
+            continue
+        dur = re.fullmatch(r'(?:bao gia\s+)?(?:co hieu luc|het han sau)\s+(\d+)\s+ngay', norm_l)
+        if dur:
+            has_date_anywhere = True
+            tags.append(('date', ((today or date.today()) + timedelta(days=int(dur[1]))).isoformat()))
+            continue
+        m_lbl_cust = re.fullmatch(r'(?:ten\s+)?(?:khach\s+hang|khach)(?:\s+la)?\s*:\s*(.+)', norm_l)
+        if m_lbl_cust:
+            nl, ol = normalized_with_map(line)
+            ml = re.fullmatch(r'(?:ten\s+)?(?:khach\s+hang|khach)(?:\s+la)?\s*:\s*(.+)', nl)
+            val = original_slice(line, ol, *ml.span(1)).strip() if ml else line.split(':', 1)[1].strip()
+            tags.append(('customer', val))
+            continue
+        m_lbl_prod = re.fullmatch(r'(?:san\s+pham|hang\s+hoa|mat\s+hang)\s*:\s*(.+)', norm_l)
+        if m_lbl_prod:
+            val = line.split(':', 1)[1].strip()
+            tags.append(('labelled_product', val))
+            continue
+        m_pl = re.fullmatch(
+            r'(?:(?:dung|lay|ap dung|chon)\s+)?(?:bang\s*gia|bg|pricelist)\s*(?:la\s*|:)?\s*(.+)',
+            norm_l,
+        )
+        if m_pl:
+            cleaned_pl = re.sub(r'^(?:dùng|lấy|áp dụng|chọn)\s+', '', line, flags=re.I).strip()
+            cleaned_pl = re.sub(r'^(?:bảng\s*giá|bang\s*gia|bg|pricelist)\s*(?:là\s*|:\s*|\s+)', '', cleaned_pl, flags=re.I).strip()
+            tags.append(('pricelist', cleaned_pl or line))
+            continue
+        if re.fullmatch(
+            r'(?:gia\s+(?:cho\s+)?)?(?:(?:kh|khach\s+hang)\s+)?(?:thuong\s+mai|benh\s+vien|mac\s+dinh|default|dai\s+ly|ban\s+le|ban\s+buon|si)(?:\s*\([a-z]{3}\))?',
+            norm_l,
+        ):
+            tags.append(('pricelist', line))
+            continue
+        m_qty = re.fullmatch(r'(?:(?:so\s+luong|sl)\s*(?:la|:)?\s*)?(-?\d+(?:[.,]\d+)*)(?:\s+' + UNITS + r')?', norm_l)
+        if m_qty:
+            qnum = _quantity(m_qty[1])
+            if qnum is not None:
+                tags.append(('quantity', qnum))
+            else:
+                tags.append(('invalid_quantity', m_qty[1]))
+            continue
+        if re.fullmatch(r'(?:so\s+luong|sl)\s*:?', norm_l):
+            tags.append(('blank_quantity', None))
+            continue
+        tags.append(('other', line))
+
+    # Pass 2: recognize payment terms on un-tagged lines (knowing whether a date exists anywhere).
+    synth_draft = {
+        **draft,
+        'quotation_data': {
+            **{k: v for k, v in (draft.get('quotation_data') or {}).items() if k != 'payment_term_id'},
+            **({'validity_date': '2099-01-01'} if has_date_anywhere else {}),
+        },
+    }
+    for i, (kind, val) in enumerate(tags):
+        if kind != 'other':
+            continue
+        pt_val, pt_rest = _extract_payment_term_phrase(str(val), synth_draft)
+        if pt_val and not pt_rest:
+            tags[i] = ('payment_term', pt_val)
+
+    # Pass 3: pair products with their quantities while keeping full comma-containing names intact.
+    parsed: dict = {}
+    if replace_customer:
+        parsed['customer_query'] = replace_customer
+    product_rows: list[tuple[str, object | None]] = []
+    invalid_qtys: list[dict] = []
+    free_customer_rows: list[str] = []
+    standalone_qtys: list[int] = []
+    no_tax = False
+    anchor_count = 1 if replace_customer else 0
+
+    def _split_trailing_qty_clause(text_line: str) -> tuple[str, object | None, str | None]:
+        nl, ol = normalized_with_map(text_line)
+        m_tq = re.fullmatch(
+            r'(.+?)\s*(?:[,;-]\s*)?(?:so\s+luong|sl)\s*(?:la|:)?\s*(-?\d+(?:[.,]\d+)*)(?:\s+' + UNITS + r')?(?:\s+(?:nhe|nha|a|di))?',
+            nl,
+        )
+        if m_tq:
+            p_name = original_slice(text_line, ol, *m_tq.span(1)).strip(' :,-')
+            if p_name and not re.search(r'\b(?:khach|bang gia|dieu khoan|thanh toan|het han)\b', plain(p_name)):
+                qv = _quantity(m_tq.group(2))
+                return (p_name, qv, None) if qv is not None else (p_name, None, m_tq.group(2))
+        kv = re.fullmatch(r'([^:]+):\s*(-?\d+(?:[.,]\d+)*)(?:\s+' + UNITS + r')?', text_line.strip())
+        if (
+            kv
+            and not re.search(r'\bmodel\s*$', plain(kv[1]).strip())
+            and not re.search(r'\b(?:khach|bang gia|ngay|het han|thanh toan|han|gia|don gia|chiet khau|so dien thoai|sdt|id|so luong|sl)\b', plain(kv[1]))
+        ):
+            qv = _quantity(kv[2])
+            return (kv[1].strip(), qv, None) if qv is not None else (kv[1].strip(), None, kv[2])
+        return text_line, None, None
+
+    paired_product_tags = {
+        i - 1 for i, (tk, _) in enumerate(tags)
+        if i > 0 and tk in ('quantity', 'invalid_quantity', 'blank_quantity') and tags[i - 1][0] in ('other', 'labelled_product')
+    }
+    numeric_cust_tags = [
+        i for i, (tk, tv) in enumerate(tags)
+        if paired_product_tags and i not in paired_product_tags and tk == 'other'
+        and re.match(r'^\d+\s+\S', str(tv))
+        and not re.match(r'^\d+\s*[.)-]\s+', str(tv))
+    ]
+    numeric_cust_idx = numeric_cust_tags[0] if len(numeric_cust_tags) == 1 else None
+
+    idx = 0
+    while idx < len(tags):
+        kind, val = tags[idx]
+        if kind == 'no_tax':
+            no_tax = True
+            idx += 1
+            continue
+        if kind == 'skip':
+            idx += 1
+            continue
+        if kind == 'date':
+            parsed.setdefault('validity_date', val)
+            anchor_count += 1
+            idx += 1
+            continue
+        if kind == 'pricelist':
+            parsed.setdefault('pricelist_query', val)
+            anchor_count += 1
+            idx += 1
+            continue
+        if kind == 'payment_term':
+            parsed.setdefault('payment_term_query', val)
+            anchor_count += 1
+            idx += 1
+            continue
+        if kind == 'customer':
+            parsed.setdefault('customer_query', val)
+            anchor_count += 1
+            idx += 1
+            continue
+        if kind == 'labelled_product':
+            p_text, p_qty, p_bad = _split_trailing_qty_clause(str(val))
+            if p_bad is not None:
+                invalid_qtys.append({'raw': p_bad, 'product_query': p_text})
+                anchor_count += 1
+                idx += 1
+                continue
+            if p_qty is None and idx + 1 < len(tags) and tags[idx + 1][0] in ('quantity', 'invalid_quantity', 'blank_quantity'):
+                nxt_k, nxt_v = tags[idx + 1]
+                if nxt_k == 'quantity':
+                    p_qty = nxt_v
+                elif nxt_k == 'invalid_quantity':
+                    invalid_qtys.append({'raw': str(nxt_v), 'product_query': p_text})
+                    anchor_count += 1
+                    idx += 2
+                    continue
+                idx += 2
+            else:
+                idx += 1
+            product_rows.append((p_text, p_qty))
+            anchor_count += 1
+            continue
+        if kind == 'other':
+            line_text = str(val)
+            # A standalone unlabelled row starting with digits (e.g. '87 và PK Mô Phỏng') when another row
+            # is already explicitly paired with a quantity is a customer name, never a product quantity.
+            if idx == numeric_cust_idx:
+                free_customer_rows.append(line_text)
+                idx += 1
+                continue
+            # If the very next line is a quantity, treat this ENTIRE line as the product name
+            # (preserving all internal commas and Model: codes untouched!).
+            if idx + 1 < len(tags) and tags[idx + 1][0] in ('quantity', 'invalid_quantity', 'blank_quantity'):
+                nxt_k, nxt_v = tags[idx + 1]
+                if nxt_k == 'quantity':
+                    product_rows.append((line_text, nxt_v))
+                elif nxt_k == 'invalid_quantity':
+                    invalid_qtys.append({'raw': str(nxt_v), 'product_query': line_text})
+                else:
+                    product_rows.append((line_text, None))
+                anchor_count += 1
+                idx += 2
+                continue
+            p_text, p_qty, p_bad = _split_trailing_qty_clause(line_text)
+            if p_bad is not None:
+                invalid_qtys.append({'raw': p_bad, 'product_query': p_text})
+                anchor_count += 1
+                idx += 1
+                continue
+            if p_qty is not None:
+                product_rows.append((p_text, p_qty))
+                anchor_count += 1
+                idx += 1
+                continue
+            if not re.search(r'\bmodel\s*:', plain(line_text)):
+                inline_lines = _product_lines(line_text)
+                if inline_lines:
+                    product_rows.extend(inline_lines)
+                    anchor_count += 1
+                    idx += 1
+                    continue
+            free_customer_rows.append(line_text)
+            idx += 1
+            continue
+        if kind == 'quantity':
+            standalone_qtys.append(int(val))
+            idx += 1
+            continue
+        idx += 1
+
+    if anchor_count < 1 and not invalid_qtys:
+        return None
+
+    if not parsed.get('customer_query'):
+        if len(free_customer_rows) == 1:
+            parsed['customer_query'] = free_customer_rows[0]
+        elif len(free_customer_rows) >= 2 and not product_rows and not invalid_qtys:
+            known_customer = bool(
+                (draft.get('quotation_data') or {}).get('partner_id')
+                or (draft.get('quotation_hints') or {}).get('customer_query')
+            )
+            saved_cust = str((draft.get('quotation_hints') or {}).get('customer_query') or '')
+            if not known_customer or (saved_cust and plain(free_customer_rows[0]) == plain(saved_cust)):
+                parsed['customer_query'] = free_customer_rows[0]
+                product_rows = [(name, None) for name in free_customer_rows[1:]]
+            else:
+                product_rows = [(name, None) for name in free_customer_rows]
+    if product_rows:
+        parsed['line_updates'] = [
+            {
+                'line_index': i,
+                'product_query': name,
+                **({'quantity': amount} if amount is not None else {}),
+                **({'tax_ids': []} if no_tax else {}),
+            }
+            for i, (name, amount) in enumerate(product_rows, 1)
+        ]
+    elif len(standalone_qtys) == 1:
+        parsed['quantity'] = standalone_qtys[0]
+    if invalid_qtys:
+        parsed['invalid_quantities'] = invalid_qtys
+    return parsed if parsed else None
 
 
 def _extract_anchor_segmented(original: str, draft: dict, today=None) -> dict | None:
@@ -654,6 +979,20 @@ def extract(text, draft=None, session=None, today=None, strict=False):
         return None
     data = draft.get('quotation_data') or {}
     facts = {'action': 'start' if creating else 'update'}
+    if '\n' in original:
+        ml = _extract_multiline_anchored(original, draft, today=today)
+        if ml:
+            facts.update(ml)
+            return facts
+    # Single-line explicit "Sản phẩm: <full name including commas and Model: code>"
+    if '\n' not in original and ';' not in original:
+        _sp_norm, _sp_off = normalized_with_map(original)
+        _m_sp = re.fullmatch(r'(?:san\s+pham|hang\s+hoa|mat\s+hang)(?:\s+la)?\s*:\s*(.+)', _sp_norm)
+        if _m_sp:
+            _sp_val = original_slice(original, _sp_off, *_m_sp.span(1)).strip()
+            if _sp_val and not re.search(r'\b(?:khach\s+hang|bang\s*gia|dieu\s+khoan|thanh\s+toan|het\s+han|don\s+gia|thue|so\s+luong|sl)\b', plain(_sp_val)):
+                facts['product_query'] = _sp_val
+                return facts
     working_original = original
     from app.business.quote_local import _extract_payment_term_phrase
     pre_term, rest_after_term = _extract_payment_term_phrase(working_original, draft)
@@ -666,7 +1005,15 @@ def extract(text, draft=None, session=None, today=None, strict=False):
     labelled_customer = explicit_customer_name(original)
     if labelled_customer:
         facts['customer_query'] = labelled_customer
-    elif active and '\n' not in original and ',' not in original and ';' not in original:
+        _m_lbl = re.search(r'\b(?:ten khach hang|khach hang|khach)(?:\s+la)?\s*:\s*([^;\n]+)', normalized_with_map(original)[0])
+        if _m_lbl:
+            _l_norm, _l_off = normalized_with_map(original)
+            _l_raw = original_slice(original, _l_off, *_m_lbl.span(1))
+            _, _l_tail = _split_customer_and_tail(_l_raw)
+            if _l_tail:
+                working_original = _l_tail
+                clauses = [part.strip() for part in re.split(r'(?:[;\n]|(?<!\d),|,(?!\d))+', working_original) if part.strip()]
+    elif active and '\n' not in original and ';' not in original and original.count(',') <= 1:
         hints = draft.get('quotation_hints') or {}
         last_answer = next((str(row.get('content') or '') for row in reversed(session.get('history') or [])
                             if row.get('role') == 'assistant'), '')
@@ -678,11 +1025,41 @@ def extract(text, draft=None, session=None, today=None, strict=False):
                                last_answer.startswith('Không tìm thấy ') and
                                len(original.split()) >= 3 and
                                plain(original).strip() not in {'benh vien', 'thuong mai', 'mac dinh', 'default'})
-        name = bare_customer_name(original, 'customer' if customer_retry or same_customer or artifact_correction
-                                  else pending_field(session, draft))
-        if name:
-            facts['customer_query'] = name
-            return facts
+        cand_cust, cand_tail = _split_customer_and_tail(original)
+        is_org_contact = ',' in cand_cust and not cand_tail and not re.search(r'\d', cand_cust)
+        if not cand_tail and (',' not in original or is_org_contact):
+            name = bare_customer_name(cand_cust, 'customer' if customer_retry or same_customer or artifact_correction
+                                      else pending_field(session, draft))
+            if name:
+                facts['customer_query'] = name
+                return facts
+    # B3a: Preserve '<org>, <contact>' in single-line 'Tạo báo giá cho ...' before splitting on commas,
+    # while never absorbing product lines or trailing notes after a comma.
+    if not labelled_customer and '\n' not in original and ';' not in original and ',' in original:
+        _o_norm, _o_off = normalized_with_map(original)
+        _m_create_cust = re.search(r'\b(?:tao|lap|len|soan)\s+(?:mot\s+|1\s+)?bao\s+gia\s+cho\s+(.+)', _o_norm)
+        if _m_create_cust:
+            _c_raw = original_slice(original, _o_off, *_m_create_cust.span(1))
+            _c_cust, _c_tail = _split_customer_and_tail(_c_raw)
+            if _c_cust.count(',') == 1:
+                _org_p, _contact_p = [s.strip() for s in _c_cust.split(',', 1)]
+                _cp_norm = plain(_contact_p)
+                _looks_like_contact = (
+                    bool(_org_p)
+                    and bool(_contact_p)
+                    and not re.search(r'\d', _contact_p)
+                    and not _product_lines(_contact_p)
+                    and not re.search(r'\b(?:va|hay|hoac|bao gia|san pham|uu tien|giao|chuyen|gui|them|bot|doi|sua|xoa|lay)\b', _cp_norm)
+                    and 1 <= len(_contact_p.split()) <= 5
+                )
+                if _looks_like_contact:
+                    facts['customer_query'] = _c_cust.rstrip(' .,!')
+                    labelled_customer = _c_cust.rstrip(' .,!')
+                    if _c_tail:
+                        working_original = _c_tail
+                        clauses = [part.strip() for part in re.split(r'(?:[;\n]|(?<!\d),|,(?!\d))+', working_original) if part.strip()]
+                    else:
+                        clauses = []
     for clause in clauses:
         normalized, offsets = normalized_with_map(clause)
         # Explicit date and payment terms use distinct anchors; bare DD/MM/YYYY is accepted when active draft needs validity_date.

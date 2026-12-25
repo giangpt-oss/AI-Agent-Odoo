@@ -623,6 +623,17 @@ async def _collect(params, context):
         if not saved:
             return ['Nháp đã thay đổi. Vui lòng thử lại.']
         return await prepare(context)
+    if turn.action == 'keep_old_customer':
+        if not previous:
+            return ['Không còn nháp báo giá đang chỉnh sửa.']
+        updated = copy.deepcopy(previous)
+        uhints = updated.setdefault('quotation_hints', {})
+        old_lbl = uhints.get('partner_label') or uhints.get('customer_query') or updated['quotation_data'].get('partner_id')
+        uhints.pop('pending_customer_change', None)
+        saved_keep = save(context, updated, previous)
+        if not saved_keep:
+            return ['Nháp đã thay đổi. Vui lòng thử lại.']
+        return await prepare(context)
     if turn.action == 'keep_unchanged':
         return ['Đã giữ nguyên thông tin báo giá hiện tại theo yêu cầu của bạn.']
     if turn.action == 'invalid_date':
@@ -642,6 +653,18 @@ async def _collect(params, context):
         )
         missing_name = f'“{turn.product_query}”' if turn.product_query else 'sản phẩm bạn nêu'
         return [f'Không tìm thấy {missing_name} trong nháp hiện tại nên tôi chưa đổi giá dòng nào.\nCác dòng hiện có:\n{summary}\nBạn muốn sửa đơn giá của dòng nào?']
+    if turn.action == 'ambiguous_qty_line':
+        if not previous or not (previous.get('quotation_data', {}).get('lines') or []):
+            return ['Nháp chưa có dòng sản phẩm nào để cập nhật số lượng. Hãy thêm sản phẩm trước nhé.']
+        lines_now = previous['quotation_data']['lines']
+        hints_now = previous.get('quotation_hints') or {}
+        options = '\n'.join(
+            f"Dòng {i}: {hints_now.get(f'product_label_{i}') or hints_now.get(f'product_query_{i}') or ln.get('product_id') or f'Dòng {i}'}"
+            for i, ln in enumerate(lines_now, 1)
+        )
+        qty_txt = int(turn.quantity) if turn.quantity is not None and float(turn.quantity).is_integer() else turn.quantity
+        qty_hint = f' {qty_txt}' if qty_txt is not None else ''
+        return [f'Chưa rõ bạn muốn đổi số lượng{qty_hint} cho dòng nào. Các dòng hiện có:\n{options}\nVui lòng nêu rõ tên sản phẩm hoặc số dòng (ví dụ: “dòng 2 lấy {qty_txt or 5} cái”). Tôi vẫn giữ nguyên toàn bộ nháp.']
     if turn.action == 'ambiguous_price_line':
         if not previous or not (previous.get('quotation_data', {}).get('lines') or []):
             return ['Nháp chưa có dòng sản phẩm nào để sửa đơn giá. Hãy thêm sản phẩm trước nhé.']
@@ -1280,7 +1303,15 @@ async def _collect(params, context):
                 hints.pop('pending_zero_price', None)
                 hints.pop('pending_zero_prices', None)
             apply_line_facts(line, payload, hints)
-            if line.line_index_explicit or line.product_query or line.price_unit is not None:
+            # B2 (R02): Only remember last_referenced on an explicit single-line reference,
+            # never while adding/creating multiple product lines in one message.
+            explicit_single_line = (
+                len(turn.line_updates or []) <= 1
+                and not (turn.line_updates and line is turn)
+                and (line.line_index_explicit or line.price_unit is not None)
+                and turn.action != 'start'
+            )
+            if explicit_single_line:
                 _record_last_ref(hints, draft, line.line_index)
     quarantine_price_candidate(draft, session(context).get('history') or [])
     pending = hints.get('selection')
@@ -1331,13 +1362,39 @@ async def _collect(params, context):
         lookup_results.append(data)
         if not isinstance(data.get('items'), list):
             break
+    # Count product lookups in this turn so B2 (R02) never auto-selects the last looked-up product.
+    product_lookup_count = sum(1 for k, _q, _i in references if k == 'products')
     for (kind, query, index), data in zip(references, lookup_results):
         if not isinstance(data.get('items'), list):
+            if pending_customer_lookup and kind == 'partners' and query == pending_customer_lookup:
+                fail_d = copy.deepcopy(saved)
+                fail_d.setdefault('quotation_hints', {})['pending_customer_change'] = {
+                    'query': query,
+                    'previous_partner_id': fail_d['quotation_data'].get('partner_id'),
+                    'previous_partner_label': fail_d['quotation_hints'].get('partner_label'),
+                    'draft_id': fail_d.get('draft_id'),
+                }
+                save(context, fail_d, saved)
             if data.get('http_status') == 429:
                 return ['Đã giữ nguyên nháp; chưa tạo báo giá. Odoo đang giới hạn truy vấn. Vui lòng chờ rồi nhắn "xem báo giá" để tra cứu tiếp.']
             return ['Đã lưu nháp. Tra cứu Odoo chưa hoàn tất: ' + str(data.get('message', 'hãy thử lại.'))]
         rows = data['items']
         if not rows:
+            if pending_customer_lookup and kind == 'partners' and query == pending_customer_lookup:
+                fail_d = copy.deepcopy(saved)
+                old_lbl = fail_d['quotation_hints'].get('partner_label') or fail_d['quotation_hints'].get('customer_query') or fail_d['quotation_data'].get('partner_id')
+                fail_d.setdefault('quotation_hints', {})['pending_customer_change'] = {
+                    'query': query,
+                    'previous_partner_id': fail_d['quotation_data'].get('partner_id'),
+                    'previous_partner_label': old_lbl,
+                    'draft_id': fail_d.get('draft_id'),
+                }
+                save(context, fail_d, saved)
+                confirmation_service.cancel_pending_draft_confirmations(
+                    user_id=context.user_id, chat_id=context.chat_id,
+                    telegram_binding_id=context.telegram_binding_id or 'default', draft_id=saved['draft_id'],
+                )
+                return [f"Không tìm thấy {query!r} trong Odoo. Tôi vẫn giữ khách hàng “{old_lbl}” và tạm khóa xác nhận. Hãy cung cấp tên khách hàng chính xác hoặc trả lời “giữ khách hàng cũ”."]
             return [f'Không tìm thấy {query!r} trong Odoo. Hãy cung cấp tên hoặc mã chính xác.']
         resolved = data.get('resolved_query') or query
         if kind == 'pricelists':
@@ -1359,15 +1416,19 @@ async def _collect(params, context):
             chosen_row = exact[0] if exact else rows[0]
             if kind == 'partners' and pending_customer_lookup and query == pending_customer_lookup:
                 draft['quotation_hints']['customer_query'] = query
+                draft['quotation_hints'].pop('pending_customer_change', None)
                 for field in ('partner_invoice_id', 'partner_shipping_id'):
                     draft['quotation_data'].pop(field, None)
+            elif kind == 'partners':
+                draft['quotation_hints'].pop('pending_customer_change', None)
             if kind == 'products' and any(r_i == index and r_q == query for r_i, r_q in pending_product_replacements):
                 line_obj = draft['quotation_data']['lines'][index - 1]
                 for dep_k in ('price_unit', 'price_confirmed', 'use_catalog_price', 'tax_ids', 'uom_id', 'name'):
                     line_obj.pop(dep_k, None)
                 draft['quotation_hints'][f'product_query_{index}'] = query
             save_reference(draft, kind, index, chosen_row)
-            if kind == 'products':
+            # B2 (R02): NEVER record last_referenced just because a product was looked up last during multi-line creation!
+            if kind == 'products' and product_lookup_count == 1 and turn.action != 'start':
                 _record_last_ref(draft['quotation_hints'], draft, index)
         else:
             if kind == 'partners' and pending_customer_lookup and query == pending_customer_lookup:
@@ -1392,7 +1453,18 @@ async def _collect(params, context):
             return ['Nháp đã thay đổi trong lúc tra cứu. Vui lòng xem lại.']
         if draft['quotation_hints'].get('selection'):
             label = 'khách hàng' if kind == 'partners' else 'bảng giá' if kind == 'pricelists' else 'điều khoản thanh toán' if kind == 'payment_terms' else f'sản phẩm dòng {index}'
-            options = '\n'.join(f"{number}. {row.get('display_name') or row.get('name')}" for number, row in enumerate(choices, 1))
+            def _opt_label(row):
+                base = str(row.get('display_name') or row.get('name') or '')
+                if kind == 'partners':
+                    extras = [
+                        str(row.get(k)).strip()
+                        for k in ('function', 'email', 'phone', 'mobile')
+                        if row.get(k) and isinstance(row.get(k), str) and str(row.get(k)).strip()
+                    ]
+                    if extras:
+                        return f"{base} ({' | '.join(extras)})"
+                return base
+            options = '\n'.join(f"{number}. {_opt_label(row)}" for number, row in enumerate(choices, 1))
             more_hint = _format_page_hint(label, len(choices), int(data.get('offset') or 0), data)
             return [f'Bạn muốn chọn {label} nào trong Odoo? Trả lời bằng số thứ tự của danh sách này.\n{options}{more_hint}']
     if deferred_nonzero_prices and saved.get('quotation_data', {}).get('pricelist_id'):

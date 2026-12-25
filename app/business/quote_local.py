@@ -378,6 +378,68 @@ def interpret(text, draft, session=None):
     _bad_date = _detect_invalid_date(text)
     if _bad_date:
         return {'action': 'invalid_date', 'name': _bad_date}
+    # B3 (R06): Explicitly keep the previous customer when a replacement lookup failed.
+    if re.fullmatch(
+        r'(?:thôi\s+|thoi\s+)?(?:giữ(?:\s+lại|\s+nguyên)?|dùng\s+lại|khong\s+doi|không\s+đổi)\s+(?:khách(?:\s+hàng)?(?:\s+cũ)?)(?:\s+(?:đi|nhé|nha|ạ))?',
+        lower,
+    ):
+        return {'action': 'keep_old_customer'}
+    # B2 (R03): Explicit "đổi/sửa/chỉnh số lượng dòng <N> thành <qty> [cái]"
+    _m_set_line_qty = re.fullmatch(
+        r'(?:đổi|doi|sửa|sua|chỉnh|chinh|cập\s+nhật|cap\s+nhat)\s+(?:số\s+lượng|so\s+luong|sl)\s+dòng\s+(?:số\s*)?(-?\d+)\s*(?:thành|thanh|lên|len|xuống|xuong|về|ve|là|la|:)?\s*'
+        r'(-?\d+(?:[.,]\d+)*|một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười)(?:\s*(?:cái|chiếc|bộ|hộp|sản\s+phẩm))?',
+        _strip_chat_fillers(text), re.I,
+    )
+    if _m_set_line_qty:
+        _slq_idx = int(_m_set_line_qty.group(1))
+        _slq_val = parse_positive_int_quantity(_m_set_line_qty.group(2))
+        if _slq_val is None:
+            return {'action': 'invalid_quantity', 'line_index': max(1, _slq_idx), 'line_index_explicit': True, 'name': _m_set_line_qty.group(2)}
+        return {'action': 'update', 'line_index': max(1, _slq_idx), 'line_index_explicit': True, 'quantity': _slq_val}
+    # B2 (R03): Explicit "dòng <N> (đơn giá|giá) <price>" (e.g. "dòng 2 giá 150k")
+    _m_line_price_first = re.fullmatch(
+        r'(?:(?:chỉnh|chinh|sửa|sua|đổi|doi|cập\s+nhật|cap\s+nhat)\s+)?dòng\s+(?:số\s*)?(-?\d+)\s+(?:đơn\s+giá|don\s+gia|giá|gia)(?:\s+(?:là|la|thành|thanh)|:\s*|\s+)'
+        r'([+-]?\d+(?:[.,]\d+)*(?:\s*(?:triệu|trieu|tr|tỷ|ty|nghìn|nghin|ngàn|ngan|k))?(?:\s*(?:đồng|dong|đ|₫|vnd|vnđ))?)',
+        _strip_chat_fillers(text), re.I,
+    )
+    if _m_line_price_first:
+        _lpf_idx = int(_m_line_price_first.group(1))
+        _lpf_raw = _m_line_price_first.group(2).strip()
+        _lpf_val = parse_price_vnd(_lpf_raw)
+        if _lpf_val is None:
+            return {'action': 'invalid_price', 'name': _lpf_raw}
+        _lpf_lines = draft.get('quotation_data', {}).get('lines') or []
+        if _lpf_idx < 1 or (_lpf_lines and _lpf_idx > len(_lpf_lines)):
+            return {'action': 'ambiguous_price_line', 'line_index': max(1, _lpf_idx), 'price_unit': _lpf_val, 'price_confirmed': True}
+        return {'action': 'update', 'line_index': _lpf_idx, 'line_index_explicit': True, 'price_unit': _lpf_val, 'price_confirmed': True}
+    # B1 (R01): Named product quantity update ("chỉnh Ghế nhựa thành 5 cái", "lấy 5 Ghế nhựa")
+    _m_named_qty_edit = re.fullmatch(
+        r'(?:chỉnh|chinh|sửa|sua|đổi|doi|cập\s+nhật)\s+(?:số\s+lượng\s+)?(.+?)\s+(?:thành|thanh|lên|len|xuống|xuong|về|ve)\s*'
+        r'(-?\d+(?:[.,]\d+)*|một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười)(?:\s*(?:cái|chiếc|bộ|hộp|sản\s+phẩm))?',
+        _strip_chat_fillers(text), re.I,
+    )
+    if _m_named_qty_edit and draft.get('quotation_data', {}).get('lines'):
+        _nq_prod = _m_named_qty_edit.group(1).strip(' :,-')
+        _nq_plain = _plain(_nq_prod)
+        if _nq_prod and not re.search(r'\b(?:khach|bang\s*gia|dieu\s+khoan|thanh\s+toan|ngay|het\s+han|dong\s+\d+|don\s+gia|gia|thue)\b', _nq_plain):
+            _nq_matches = _find_matching_lines(draft, _nq_prod)
+            if len(_nq_matches) == 1:
+                _nq_val = parse_positive_int_quantity(_m_named_qty_edit.group(2))
+                if _nq_val is None:
+                    return {'action': 'invalid_quantity', 'line_index': _nq_matches[0], 'line_index_explicit': True, 'product_query': _nq_prod, 'name': _m_named_qty_edit.group(2)}
+                return {'action': 'update', 'line_index': _nq_matches[0], 'line_index_explicit': True, 'quantity': _nq_val}
+    _m_take_qty_prod = re.fullmatch(
+        r'(?:lấy|lay)\s+(-?\d+(?:[.,]\d+)*|một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười)(?:\s+(?:cái|chiếc|bộ|hộp))?\s+(.+)',
+        _strip_chat_fillers(text), re.I,
+    )
+    if _m_take_qty_prod and draft.get('quotation_data', {}).get('lines'):
+        _tp_prod = _m_take_qty_prod.group(2).strip(' :,-')
+        _tp_matches = _find_matching_lines(draft, _tp_prod)
+        if len(_tp_matches) == 1:
+            _tp_val = parse_positive_int_quantity(_m_take_qty_prod.group(1))
+            if _tp_val is None:
+                return {'action': 'invalid_quantity', 'line_index': _tp_matches[0], 'line_index_explicit': True, 'product_query': _tp_prod, 'name': _m_take_qty_prod.group(1)}
+            return {'action': 'update', 'line_index': _tp_matches[0], 'line_index_explicit': True, 'quantity': _tp_val}
     # Explicit delete line / remove product (BG-08, BG-24, BG-25, BG-26)
     _m_del_idx = re.fullmatch(r'(?:xóa|xoá|xoa|bỏ|bo|hủy|huỷ)\s+dòng\s+(?:số\s*)?(\d+)(?:\s+(?:đi|nhé|nha|ạ))?', lower)
     if _m_del_idx:
@@ -390,12 +452,23 @@ def interpret(text, draft, session=None):
             return {'action': 'update', 'line_operation': 'delete', 'line_index': _del_matches[0], 'line_index_explicit': True, 'product_query': _del_q}
         if draft.get('quotation_data', {}).get('lines'):
             return {'action': 'update', 'line_operation': 'delete', 'product_query': _del_q}
-    # Explicit replace customer ("đổi khách hàng thành Công ty ABC/XYZ") — BG-11, BG-29
+    # Explicit replace customer ("đổi khách hàng thành Công ty ABC/XYZ", incl. '<org>, <contact>[, số lượng N]') — BG-11, BG-29, B3a
     _m_rep_cust = re.fullmatch(r'(?:đổi|doi|sửa|sua|chuyển|chuyen|thay)\s+(?:khách\s+hàng|khach\s+hang|khách|khach)(?:\s+từ\s+.+?)?\s+(?:thành|thanh|sang|lên|len|là|la)\s+(.+?)(?:\s+(?:nhé|nha|ạ|đi))?', text, re.I)
     if _m_rep_cust:
-        _new_cust = _m_rep_cust.group(1).strip(' :,-.')
-        if _new_cust:
-            return {'action': 'update', 'customer_query': _new_cust}
+        _new_cust_raw = _m_rep_cust.group(1).strip(' :,-.')
+        if _new_cust_raw:
+            _m_tail_q = re.search(
+                r',\s*(?:số\s+lượng|so\s+luong|sl)(?:\s+là|\s*:)?\s*(-?\d+(?:[.,]\d+)*|một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười)(?:\s*(?:cái|chiếc|bộ|hộp|sản\s+phẩm))?$',
+                _new_cust_raw, re.I,
+            )
+            if _m_tail_q:
+                _cust_only = _new_cust_raw[:_m_tail_q.start()].strip(' :,-.')
+                _tq = parse_positive_int_quantity(_m_tail_q.group(1))
+                if _cust_only:
+                    if _tq is None:
+                        return {'action': 'invalid_quantity', 'customer_query': _cust_only, 'name': _m_tail_q.group(1)}
+                    return {'action': 'update', 'customer_query': _cust_only, 'quantity': _tq}
+            return {'action': 'update', 'customer_query': _new_cust_raw}
     # Explicit replace product ("đổi sản phẩm thành Bàn gỗ" / "đổi Ghế nhựa thành Bàn gỗ") — BG-12, BG-32
     _m_rep_prod_gen = re.fullmatch(r'(?:đổi|doi|sửa|sua|chuyển|chuyen|thay)\s+(?:sản\s+phẩm|san\s+pham|sp)(?:\s+dòng\s+(\d+))?\s+(?:thành|thanh|sang|là|la)\s+(.+?)(?:\s+(?:nhé|nha|ạ|đi))?', text, re.I)
     if _m_rep_prod_gen:
@@ -493,10 +566,11 @@ def interpret(text, draft, session=None):
 
     # Apply independent facts from one message together. A conflicting or
     # ambiguous clause aborts the merge, leaving the existing draft untouched.
-    if re.search(r'(?:(?<!\d)[,;]|[,;](?!\d))|\s+(?:và|va)\s+', text, re.I):
+    if '\n' not in text and re.search(r'(?:(?<!\d)[,;]|[,;](?!\d))|\s+(?:và|va)\s+', text, re.I):
         parts = [part.strip() for part in re.split(r'(?:(?<!\d)[,;]|[,;](?!\d))|\s+(?:và|va)\s+', text, flags=re.I) if part.strip()]
         merged = {}
         line_map: dict[int, dict] = {}
+        add_lines: list[dict] = []
         valid = True
         for part in parts:
             price_value = _parse_natural_price(part)
@@ -506,7 +580,7 @@ def interpret(text, draft, session=None):
             )
             sub = (
                 {'action': 'update', 'price_unit': price_value, 'price_confirmed': True}
-                if price_value is not None and price_has_context
+                if price_value is not None and price_has_context and not re.search(r'\bdòng\s+(?:số\s*)?\d+\b', part, re.I)
                 else interpret(part, draft, session)
             )
             if not sub and len(parts) > 1:
@@ -533,6 +607,11 @@ def interpret(text, draft, session=None):
                 if not valid:
                     break
                 merged['action'] = sub['action']
+                continue
+            # B1 (R01): Keep explicit ADD lines separate so adding a product and editing another
+            # line in the same message never overwrite or cancel each other!
+            if sub.get('line_operation') == 'add':
+                add_lines.append({k: v for k, v in sub.items() if k != 'action'})
                 continue
             # Merge line-specific facts into line_map when multiple distinct lines are targeted in one message!
             sub_li = sub.get('line_index') if sub.get('line_index_explicit') else None
@@ -563,8 +642,15 @@ def interpret(text, draft, session=None):
                 merged[key] = value
             if not valid:
                 break
-        if valid and (merged or line_map):
-            if len(line_map) > 1:
+        if valid and (merged or line_map or add_lines):
+            if add_lines:
+                # Attach bare price from the same turn (e.g. "thêm 3 Bàn gỗ, giá 150k") to the single add line.
+                if len(add_lines) == 1 and 'price_unit' in merged and 'price_unit' not in add_lines[0]:
+                    add_lines[0]['price_unit'] = merged.pop('price_unit')
+                    if 'price_confirmed' in merged:
+                        add_lines[0]['price_confirmed'] = merged.pop('price_confirmed')
+                merged['line_updates'] = [*(line_map[k] for k in sorted(line_map)), *add_lines]
+            elif len(line_map) > 1:
                 merged['line_updates'] = [line_map[k] for k in sorted(line_map)]
             elif len(line_map) == 1:
                 only = next(iter(line_map.values()))
@@ -706,9 +792,17 @@ def interpret(text, draft, session=None):
         _qe_val = parse_positive_int_quantity(_m_qty_edit.group(1))
         if _qe_val is None:
             return {'action': 'invalid_quantity', 'name': _m_qty_edit.group(1)}
-        _ref_li = _active_reference_line(draft) if len(draft.get('quotation_data', {}).get('lines') or []) > 1 else None
+        _qe_lines = draft.get('quotation_data', {}).get('lines') or []
+        _ref_li = _active_reference_line(draft) if len(_qe_lines) > 1 else None
         if _ref_li is not None:
             return {'action': 'update', 'line_index': _ref_li, 'line_index_explicit': True, 'quantity': _qe_val}
+        if (
+            len(_qe_lines) > 1
+            and not hints.get('pending_invalid_quantities')
+            and not hints.get('pending_price_input')
+            and sum(1 for _l in _qe_lines if 'quantity' not in _l) != 1
+        ):
+            return {'action': 'ambiguous_qty_line', 'quantity': _qe_val}
         return {'action': 'update', 'quantity': _qe_val}
 
     quantity_only = re.fullmatch(
@@ -722,9 +816,17 @@ def interpret(text, draft, session=None):
         qty_val = parse_positive_int_quantity(quantity_only.group(1))
         if qty_val is None:
             return {'action': 'invalid_quantity', 'name': quantity_only.group(1)}
-        _ref_li = _active_reference_line(draft) if len(draft.get('quotation_data', {}).get('lines') or []) > 1 else None
+        _qo_lines = draft.get('quotation_data', {}).get('lines') or []
+        _ref_li = _active_reference_line(draft) if len(_qo_lines) > 1 else None
         if _ref_li is not None:
             return {'action': 'update', 'line_index': _ref_li, 'line_index_explicit': True, 'quantity': qty_val}
+        if (
+            len(_qo_lines) > 1
+            and not hints.get('pending_invalid_quantities')
+            and not hints.get('pending_price_input')
+            and sum(1 for _l in _qo_lines if 'quantity' not in _l) != 1
+        ):
+            return {'action': 'ambiguous_qty_line', 'quantity': qty_val}
         return {'action': 'update', 'quantity': qty_val}
 
     quantity_with_unit = re.fullmatch(
@@ -737,6 +839,17 @@ def interpret(text, draft, session=None):
         qty_val = parse_positive_int_quantity(quantity_with_unit.group(1))
         if qty_val is None:
             return {'action': 'invalid_quantity', 'name': quantity_with_unit.group(1)}
+        _qu_lines = draft.get('quotation_data', {}).get('lines') or []
+        _ref_li = _active_reference_line(draft) if len(_qu_lines) > 1 else None
+        if _ref_li is not None:
+            return {'action': 'update', 'line_index': _ref_li, 'line_index_explicit': True, 'quantity': qty_val}
+        if (
+            len(_qu_lines) > 1
+            and not hints.get('pending_invalid_quantities')
+            and not hints.get('pending_price_input')
+            and sum(1 for _l in _qu_lines if 'quantity' not in _l) != 1
+        ):
+            return {'action': 'ambiguous_qty_line', 'quantity': qty_val}
         return {'action': 'update', 'quantity': qty_val}
     # P1 (pending invalid qty): Bare positive integer or invalid number resolves the queued bad line.
     pending_bad_qtys = hints.get('pending_invalid_quantities')
@@ -787,7 +900,7 @@ def interpret(text, draft, session=None):
             if len(default_matches) == 1:
                 return {'action': 'update', 'selected_id': default_matches[0]}
     # Check multi-clause messages containing both pricelist and manual unit price BEFORE greedy _pricelist_reply.
-    if re.search(r'(?:(?<!\d)[,;]|[,;](?!\d))', text) and re.search(r'đơn giá|don gia', lower):
+    if '\n' not in text and re.search(r'(?:(?<!\d)[,;]|[,;](?!\d))', text) and re.search(r'đơn giá|don gia', lower):
         parts = [p.strip() for p in re.split(r'(?:(?<!\d)[,;]|[,;](?!\d))', text) if p.strip()]
         if len(parts) > 1:
             combined = {}
@@ -832,10 +945,25 @@ def interpret(text, draft, session=None):
         lower.rstrip('.!?'),
     ):
         return {'action': 'cancel'}
-    for pattern, field in [(r'(?:khách hàng|khách)(?: là|:)?\s+(.+)', 'customer_query'), (r'sản phẩm(?: là|:)?\s+(.+)', 'product_query')]:
+    for pattern, field in [(r'(?:khách hàng|khách)(?:(?:\s+là)?\s*:|\s+là|\s+)\s*(.+)', 'customer_query'), (r'sản phẩm(?: là|:)?\s+(.+)', 'product_query')]:
         match = re.fullmatch(pattern, text, re.I)
-        if match and not re.search(r'[,;\n]|\s(?:và|hay|số lượng|không)\s|\bID\b', match[1], re.I):
-            return {'action': 'update', field: match[1].strip()}
+        if match:
+            _val = match[1].strip(' :,-.')
+            if field == 'customer_query':
+                _m_tail_q = re.search(
+                    r',\s*(?:số\s+lượng|so\s+luong|sl)(?:\s+là|\s*:)?\s*(-?\d+(?:[.,]\d+)*|một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười)(?:\s*(?:cái|chiếc|bộ|hộp|sản\s+phẩm))?$',
+                    _val, re.I,
+                )
+                _cust_check = _val[:_m_tail_q.start()].strip(' :,-.') if _m_tail_q else _val
+                if _cust_check and _cust_check.count(',') <= 1 and not re.search(r'[;\n]|\s(?:và|hay|không)\s|\b(?:bảng\s*giá|điều\s+khoản|thanh\s+toán|hết\s+hạn|đơn\s+giá|thuế|sản\s+phẩm|ID)\b', _cust_check, re.I):
+                    if _m_tail_q:
+                        _tq = parse_positive_int_quantity(_m_tail_q.group(1))
+                        if _tq is None:
+                            return {'action': 'invalid_quantity', 'customer_query': _cust_check, 'name': _m_tail_q.group(1)}
+                        return {'action': 'update', 'customer_query': _cust_check, 'quantity': _tq}
+                    return {'action': 'update', 'customer_query': _cust_check}
+            elif not re.search(r'[;\n]|\b(?:khách\s+hàng|bảng\s*giá|điều\s+khoản|thanh\s+toán|hết\s+hạn|đơn\s+giá|thuế|số\s+lượng|ID)\b', _val, re.I) and (',' not in _val or re.search(r'^\s*sản\s+phẩm\s*:', text, re.I)):
+                return {'action': 'update', field: _val}
     # Only explicit "id <number>" may select by internal Odoo ID; bare numbers are strictly ordinals.
     match = re.fullmatch(r'(?:(?:chọn|lấy)(?: khách hàng| sản phẩm| bảng giá)?\s+)?id\s*(\d+)', lower)
     if match and selection:
@@ -878,6 +1006,17 @@ def interpret(text, draft, session=None):
         qty_val = parse_positive_int_quantity(match[1])
         if qty_val is None:
             return {'action': 'invalid_quantity', 'name': match[1]}
+        _ml_lines = draft.get('quotation_data', {}).get('lines') or []
+        _ref_li = _active_reference_line(draft) if len(_ml_lines) > 1 else None
+        if _ref_li is not None:
+            return {'action': 'update', 'line_index': _ref_li, 'line_index_explicit': True, 'quantity': qty_val}
+        if (
+            len(_ml_lines) > 1
+            and not hints.get('pending_invalid_quantities')
+            and not hints.get('pending_price_input')
+            and sum(1 for _l in _ml_lines if 'quantity' not in _l) != 1
+        ):
+            return {'action': 'ambiguous_qty_line', 'quantity': qty_val}
         return {'action': 'update', 'quantity': qty_val}
     # P0-01/02: Check bare unit price & explicit line unit price BEFORE named product price,
     # so "Đơn giá 200000 đồng" or "Đơn giá -50000" is never split into product + partial digits.
@@ -975,6 +1114,8 @@ def interpret(text, draft, session=None):
         sub_update = interpret(term_rest, draft, session)
         if sub_update and sub_update.get('action') == 'update' and 'payment_term_query' not in sub_update:
             return {**sub_update, 'payment_term_query': term_val}
+    if '\n' in text:
+        return None
     clauses = [part.strip() for part in re.split(r'[,;]|\s+và\s+', lower)]
     facts = {}
     for clause in clauses:

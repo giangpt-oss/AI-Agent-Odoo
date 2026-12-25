@@ -135,8 +135,8 @@ class QuoteTurn(QuoteLineFacts):
         'finish_lines', 'explain', 'retry_pdf', 'lookup', 'help', 'decline',
         'other', 'discard_price_candidate', 'restore_product_candidate',
         'next_page', 'prev_page', 'invalid_selection', 'invalid_quantity',
-        'invalid_price', 'ambiguous_price_line', 'ambiguous_price_value',
-        'keep_old_price', 'unknown_price_product', 'invalid_date', 'keep_unchanged',
+        'invalid_price', 'ambiguous_price_line', 'ambiguous_qty_line', 'ambiguous_price_value',
+        'keep_old_price', 'keep_old_customer', 'unknown_price_product', 'invalid_date', 'keep_unchanged',
         'zero_price_confirm', 'zero_price_retry',
     ] = 'update'
     customer_query: str | None = Field(default=None, max_length=200)

@@ -1300,10 +1300,11 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
         if (deterministic_turn
                 and (
                     deterministic_turn.get('action') in (
-                        'ambiguous_price_value', 'keep_old_price', 'keep_unchanged',
+                        'ambiguous_price_value', 'ambiguous_qty_line', 'keep_old_price', 'keep_old_customer', 'keep_unchanged',
                         'invalid_date', 'unknown_price_product', 'invalid_price',
                     )
                     or deterministic_turn.get('line_operation') in ('add', 'replace', 'delete')
+                    or bool(deterministic_turn.get('line_updates'))
                     or (
                         deterministic_turn.get('action') in ('update', 'invalid_quantity', 'ambiguous_price_line')
                         and (
@@ -1312,7 +1313,15 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                             or deterministic_turn.get('payment_term_query') is not None
                             or deterministic_turn.get('validity_date') is not None
                             or deterministic_turn.get('pricelist_query') is not None
-                            or (deterministic_turn.get('customer_query') is not None and active.get('draft_type') == 'quotation')
+                            or (
+                                deterministic_turn.get('customer_query') is not None
+                                and active.get('draft_type') == 'quotation'
+                                and (
+                                    ',' in deterministic_turn['customer_query']
+                                    or deterministic_turn.get('quantity') is not None
+                                    or bool(re.match(r'^(?:đổi|doi|sửa|sua|chuyển|chuyen|thay)\s+(?:khách|khach)', text.strip(), re.I))
+                                )
+                            )
                             or deterministic_turn.get('line_index_explicit')
                         )
                     )
@@ -1670,6 +1679,14 @@ Gửi tin nhắn qua email dùng action=message, options.body là nội dung ng�
                     elif turn.line_updates and len(turn.line_updates) == len(local_lines):
                         for t_line, l_line in zip(turn.line_updates, local_lines):
                             if not t_line.product_query and l_line.product_query:
+                                t_line.product_query = l_line.product_query
+                            elif (
+                                t_line.product_query
+                                and l_line.product_query
+                                and len(l_line.product_query) > len(t_line.product_query)
+                                and quote_plain(t_line.product_query).strip() in quote_plain(l_line.product_query)
+                            ):
+                                # Restore full comma-containing product name if LLM truncated its prefix.
                                 t_line.product_query = l_line.product_query
                             if t_line.quantity is None and l_line.quantity is not None:
                                 t_line.quantity = l_line.quantity

@@ -505,6 +505,10 @@ def pending_question_prompt(draft: dict | None) -> str | None:
     if hints.get('unclassified_product_candidate'):
         text = hints['unclassified_product_candidate'].get('text') or ''
         return f'Thông tin ‘{text}’ trước đó chỉ là bảng giá, đúng không? Trả lời Có hoặc Không.'
+    if isinstance(hints.get('pending_customer_change'), dict) and hints['pending_customer_change'].get('query'):
+        pc = hints['pending_customer_change']
+        old_lbl = pc.get('previous_partner_label') or hints.get('partner_label') or 'khách cũ'
+        return f"Chưa đổi được sang khách hàng “{pc['query']}” (không tìm thấy hoặc chưa xác minh được trên Odoo). Tôi vẫn giữ “{old_lbl}” và tạm khóa xác nhận. Hãy nhập tên khách hàng chính xác khác hoặc trả lời “giữ khách hàng cũ”."
     pending_zero_list = hints.get('pending_zero_prices')
     if isinstance(pending_zero_list, list) and pending_zero_list:
         pz = pending_zero_list[0]
