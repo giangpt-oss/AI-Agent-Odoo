@@ -132,7 +132,9 @@ class LocalTaskProvider(TaskProvider):
         def _exec():
             query = "SELECT id, title, description, status, priority, due_at, timezone, project, tags, created_at, updated_at, owner_key, revision FROM tasks WHERE 1=1"
             params = []
-            if "status" in filters:
+            if str(filters.get("status", "")).lower() == "open":
+                query += " AND UPPER(status) IN ('TODO', 'OPEN', 'IN_PROGRESS')"
+            elif "status" in filters:
                 query += " AND status = ?"
                 params.append(filters["status"])
             if "priority" in filters:

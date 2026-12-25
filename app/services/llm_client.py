@@ -84,17 +84,20 @@ def _available_providers(settings) -> list[str]:
     has_gemini = isinstance(getattr(settings, "GEMINI_API_KEY", None), str) and bool(settings.GEMINI_API_KEY.strip())
     has_groq = isinstance(getattr(settings, "GROQ_API_KEY", None), str) and bool(settings.GROQ_API_KEY.strip())
     has_openai = isinstance(getattr(settings, "OPENAI_API_KEY", None), str) and bool(settings.OPENAI_API_KEY.strip())
+    has_a6api = isinstance(getattr(settings, "A6API_API_KEY", None), str) and bool(settings.A6API_API_KEY.strip())
 
     order: list[str] = []
     pref = getattr(settings, "DEFAULT_LLM_PROVIDER", "gemini")
-    if pref == "groq" and has_groq:
+    if pref == "a6api" and has_a6api:
+        order.append("a6api")
+    elif pref == "groq" and has_groq:
         order.append("groq")
     elif pref == "openai" and has_openai:
         order.append("openai")
     elif has_gemini:
         order.append("gemini")
 
-    for p, ok in (("gemini", has_gemini), ("groq", has_groq), ("openai", has_openai)):
+    for p, ok in (("a6api", has_a6api), ("gemini", has_gemini), ("groq", has_groq), ("openai", has_openai)):
         if ok and p not in order:
             order.append(p)
     # Deprioritize providers currently in cooldown after repeated timeout/429/504
@@ -161,14 +164,28 @@ async def _invoke_provider(
 ) -> tuple[str, LLMCallMetrics]:
     t0 = time.perf_counter()
 
-    if provider in ("groq", "openai"):
-        api_key = settings.GROQ_API_KEY if provider == "groq" else settings.OPENAI_API_KEY
-        base_url = getattr(settings, "GROQ_BASE_URL", "https://api.groq.com/openai/v1") if provider == "groq" else "https://api.openai.com/v1"
-        model = model_override or settings.INTENT_LLM_MODEL or settings.DEFAULT_LLM_MODEL or "openai/gpt-oss-120b"
-        if "gemini" in model.lower():
-            model = "openai/gpt-oss-120b" if provider == "groq" else "gpt-4o-mini"
+    if provider in ("groq", "openai", "a6api"):
+        if provider == "a6api":
+            api_key = settings.A6API_API_KEY
+            base_url = getattr(settings, "A6API_BASE_URL", None) or "https://api.a6api.com/v1"
+            configured_a6 = getattr(settings, "A6API_MODEL", None) or "gpt-6.2-sol"
+            model = model_override or configured_a6
+            if "gemini" in model.lower():
+                model = configured_a6
+        elif provider == "groq":
+            api_key = settings.GROQ_API_KEY
+            base_url = getattr(settings, "GROQ_BASE_URL", "https://api.groq.com/openai/v1")
+            model = model_override or settings.INTENT_LLM_MODEL or settings.DEFAULT_LLM_MODEL or "openai/gpt-oss-120b"
+            if "gemini" in model.lower():
+                model = "openai/gpt-oss-120b"
+        else:
+            api_key = settings.OPENAI_API_KEY
+            base_url = "https://api.openai.com/v1"
+            model = model_override or settings.INTENT_LLM_MODEL or settings.DEFAULT_LLM_MODEL or "gpt-4o-mini"
+            if "gemini" in model.lower():
+                model = "gpt-4o-mini"
 
-        def _sync_oai(chosen_model: str):
+        def _sync_oai(chosen_model: str, *, use_json_mode: bool = True):
             client = _get_openai_client(api_key, base_url, timeout_s)
             content_prompt = prompt
             if response_schema:
@@ -182,7 +199,7 @@ async def _invoke_provider(
                 "messages": [{"role": "user", "content": content_prompt}],
                 "temperature": 0.1,
             }
-            if response_schema:
+            if response_schema and use_json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
             resp = client.chat.completions.create(**kwargs)
             usage = getattr(resp, "usage", None)
@@ -197,7 +214,12 @@ async def _invoke_provider(
             text, p_tok, o_tok = await asyncio.wait_for(asyncio.to_thread(_sync_oai, used_model), timeout=timeout_s)
         except Exception as exc:
             status_code = getattr(exc, "status_code", None)
-            if provider == "groq" and status_code in (404, 413, 429) and used_model != "openai/gpt-oss-20b":
+            if provider == "a6api" and status_code == 400 and "response_format" in str(exc).lower() and response_schema:
+                logger.warning("a6api_json_mode_fallback model=%s retrying_without_response_format", used_model)
+                text, p_tok, o_tok = await asyncio.wait_for(
+                    asyncio.to_thread(_sync_oai, used_model, use_json_mode=False), timeout=timeout_s
+                )
+            elif provider == "groq" and status_code in (404, 413, 429) and used_model != "openai/gpt-oss-20b":
                 used_model = "openai/gpt-oss-20b"
                 logger.warning("groq_model_fallback from=%s to=%s status=%s", model, used_model, status_code)
                 text, p_tok, o_tok = await asyncio.wait_for(asyncio.to_thread(_sync_oai, used_model), timeout=timeout_s)
@@ -281,7 +303,7 @@ async def generate_json(
     settings = settings_override if settings_override is not None else get_settings()
     providers = _available_providers(settings)
     if not providers:
-        raise ValueError("No LLM API key configured (GEMINI_API_KEY / GROQ_API_KEY / OPENAI_API_KEY)")
+        raise ValueError("No LLM API key configured (GEMINI_API_KEY / A6API_API_KEY / GROQ_API_KEY / OPENAI_API_KEY)")
 
     eff_timeout = float(timeout_seconds) if timeout_seconds is not None else (28.0 if response_schema else 20.0)
     eff_timeout = max(1.0, min(eff_timeout, 28.0))

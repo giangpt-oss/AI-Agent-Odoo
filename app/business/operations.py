@@ -6,6 +6,7 @@ import re
 import time
 
 from app.business.client import request
+from app.business.line_patch import describe, patch_lines
 from app.business.purchase_local import (
     fold_vi,
     interpret_purchase_create,
@@ -46,17 +47,66 @@ STOCK_FLOW_ACTIONS = {
 }
 
 
+def _chatter_draft_needs_input(active):
+    if not isinstance(active, dict) or active.get('draft_type') != 'business':
+        return False
+    act = active.get('business_action')
+    if act not in CHATTER_ACTIONS:
+        return False
+    opts = ((active.get('business_data') or {}).get('options') or {})
+    if act == 'business.sales.note':
+        return not str(opts.get('body') or '').strip()
+    if act == 'business.sales.message':
+        return not str(opts.get('body') or '').strip() or not str(opts.get('recipient') or '').strip()
+    if act == 'business.sales.activity':
+        return not str(opts.get('activity_type') or '').strip()
+    if act == 'business.sales.meeting':
+        return not (opts.get('summary') and opts.get('start') and opts.get('stop'))
+    return False
+
+
 def looks_like_quote_chatter(text, active):
-    lower = text.casefold()
+    stripped = (text or '').strip()
+    if not stripped or stripped.startswith('/'):
+        return False
+    lower = stripped.casefold()
+    if lower.rstrip('.!') in {
+        'xác nhận', 'đồng ý', 'ok xác nhận', 'có', 'có nhé', 'ok',
+        'hủy', 'hủy bỏ', 'hủy bản nháp', 'huỷ bản nháp', 'không xác nhận', 'từ chối',
+    }:
+        return False
     if re.match(r'^(?:(?:hãy|giúp tôi|cho tôi)\s+)?(?:xem|tra cứu|liệt kê|kiểm tra)\b', lower):
         return False
     if re.search(r'gửi\s+(?:email\s+|mail\s+)?(?:file\s+)?báo giá\b', lower) and not re.search(r'nội dung|tin nhắn|lời nhắn', lower):
         return False
     new_quote = re.match(r'^(?:(?:hãy|giúp tôi|tôi muốn)\s+)?(?:tạo|lập)(?:\s+cho tôi)?\s+(?:(?:một|1)\s+)?báo giá\b', lower)
-    request = re.search(r'ghi chú|gửi tin|gửi email|gửi mail|nhắn tin|tin nhắn|lên lịch|lịch họp|hẹn gọi|cuộc họp|việc cần làm|hoạt động|nhắc tôi|lịch nhắc|nhắc nhở', lower)
+    if new_quote:
+        return False
+    active = active or {}
+    in_chatter_draft = active.get('draft_type') == 'business' and active.get('business_action') in CHATTER_ACTIONS
+    explicit_other_domain = bool(
+        re.search(
+            r'\b(?:drive|docs|sheets|slides|gmail|google\s+calendar|đơn\s+mua|rfq|po\d{3,}|phiếu\s+kho|nhập\s+kho|xuất\s+kho|wh/|báo\s+cáo|quy\s+chế|nội\s+quy|chính\s+sách|sổ\s+tay)\b',
+            re.sub(r'[\w.+-]+@[\w.-]+\.\w+', ' ', lower),
+        )
+        or (
+            re.search(r'\b(?:soạn|viết)\s+(?:nháp\s+|bản\s+nháp\s+)?(?:email|e-mail|mail|thư)\b', lower)
+            and not re.search(r'\bbáo giá\b|\bS\d{3,}\b', text, re.I)
+        )
+    )
+    if in_chatter_draft and not explicit_other_domain:
+        if _chatter_draft_needs_input(active):
+            return True
+        if re.search(r'\b(?:sửa|đổi|thay|cập nhật|thêm|bổ sung)\s+(?:nội dung|ghi chú|người nhận|tiêu đề|tóm tắt|thời gian|hạn)\b', lower):
+            return True
+    request = re.search(
+        r'ghi chú|gửi tin|gửi email|gửi mail|nhắn tin|tin nhắn|lên lịch|lịch họp|hẹn gọi|cuộc họp|việc cần làm|hoạt động|nhắc tôi|lịch nhắc|nhắc nhở'
+        r'|(?:^|\s)@[a-zA-ZÀ-ỹ0-9_]+|\btag\b',
+        lower,
+    )
     quote = re.search(r'\bbáo giá\b|\bS\d{3,}\b', text, re.I) or active.get('draft_type') == 'quotation'
-    quote = quote or active.get('business_action') in CHATTER_ACTIONS
-    return bool(request and quote and not new_quote)
+    quote = quote or in_chatter_draft
+    return bool(request and quote and not explicit_other_domain)
 
 
 def allowed_action(settings, action=None):
@@ -118,7 +168,7 @@ def register(registry, tool_type):
     available_actions = [action for action in ACTIONS if allowed_action(settings, action)]
     common = {'type': 'object', 'additionalProperties': False}
     definitions = [
-        ('business.quotation_chatter', 'read', 'Chuẩn bị gửi tin, ghi chú, hoạt động hoặc cuộc họp gắn với báo giá.', {
+        ('business.quotation_chatter', 'read', 'Chuẩn bị gửi tin, ghi chú (hỗ trợ @mention hoặc options.mention_queries để tag đồng nghiệp trên Odoo), hoạt động hoặc cuộc họp gắn với báo giá.', {
             'quotation_name': {'type': 'string'}, 'action': {'enum': ['message', 'note', 'activity', 'meeting']},
             'options': {'type': 'object'}, 'company_id': {'type': 'integer'}}),
         ('business.quotation_flow', 'read', 'Xin duyệt/duyệt/từ chối/gửi báo giá theo số Odoo. Chỉ chuẩn bị bản xem trước, mọi thực thi phải xác nhận riêng. Không gọi để tạo báo giá mới.', {
@@ -168,6 +218,12 @@ def register(registry, tool_type):
         definitions.append(('business.stock_flow', 'read', 'Chuẩn bị thao tác vòng đời phiếu giao hàng / nhập kho / chuyển kho đúng mã phiếu Odoo (xác nhận, giữ hàng, bỏ giữ hàng, hoàn tất giao/nhận, trả hàng, hủy).', {
             'picking_name': {'type': 'string'},
             'action': {'enum': ['confirm', 'reserve', 'unreserve', 'validate', 'return', 'cancel']},
+            'location_id': {'type': 'integer'},
+            'lines': {'type': 'array', 'items': {'type': 'object', 'required': ['quantity'], 'properties': {
+                'id': {'type': 'integer'}, 'move_id': {'type': 'integer'}, 'product_id': {'type': 'integer'},
+                'quantity': {'type': 'number', 'minimum': 0}, 'unit': {'type': 'string'}, 'uom_id': {'type': 'integer'},
+                'lot_id': {'type': 'integer'}, 'lot': {'type': 'string'},
+            }}},
             'backorder': {'enum': ['create', 'cancel']},
             'company_id': {'type': 'integer'},
         }))
@@ -244,10 +300,14 @@ def format_result(data):
     return ['\n'.join(output)]
 
 
-async def read(tool, params, context):
+async def read(tool, params, context, *, unresolved=None, questions=None):
     from app.core.config import get_settings
     if not allowed_action(get_settings()):
         return ['Thao tác nghiệp vụ chưa được bật để nghiệm thu.']
+    if tool in ('business.purchase_create', 'business.stock_create'):
+        request_id = getattr(context, 'request_id', None) or params.get('request_id')
+        if request_id and request_id in (session(context).get('active_draft') or {}).get('line_requests', []):
+            return ['Yêu cầu này đã được lưu. Không thêm dòng lần nữa.']
     if tool == 'business.purchase_create':
         if not allowed_action(get_settings(), 'business.purchases.create'):
             return ['Thao tác mua hàng chưa được bật.']
@@ -292,6 +352,15 @@ async def read(tool, params, context):
             return ['Thao tác kho / giao hàng chưa được bật.']
         return await prepare_stock_draft(params, context)
     if tool == 'business.stock_flow':
+        if original := getattr(context, 'user_text', None):
+            parsed = interpret_stock_flow(original)
+            if not parsed or (
+                parsed.get('action') != params.get('action')
+                or str(parsed.get('picking_name') or '').upper() != str(params.get('picking_name') or '').strip().upper()
+            ):
+                return ['Hãy xác nhận lại thao tác và mã phiếu kho.']
+            # Quantities and remainder decisions must come directly from this request.
+            params = parsed
         name = str(params.get('picking_name') or '').strip().upper()
         op = str(params.get('action') or '').strip()
         action = 'business.stock.' + op
@@ -315,114 +384,12 @@ async def read(tool, params, context):
         data: dict = {'target_id': row['id']}
         if isinstance(row.get('company_id'), list) and row['company_id']:
             data['company_id'] = row['company_id'][0]
-        if action == 'business.stock.validate':
-            move_lines = row.get('move_lines') or []
-            moves = row.get('moves') or []
-            moves_by_id = {m.get('id'): m for m in moves if m.get('id')}
-            user_lines = params.get('lines')
-            exec_lines = []
-            missing_prompts = []
-
-            if isinstance(user_lines, list) and user_lines:
-                for item in user_lines:
-                    if not isinstance(item, dict) or item.get('quantity') is None:
-                        missing_prompts.append('Thiếu số lượng thực tế cho một dòng hàng.')
-                        continue
-                    qty_val = float(item['quantity'])
-                    entry: dict = {'quantity': qty_val}
-                    if item.get('id'):
-                        entry['id'] = item['id']
-                    elif item.get('move_id'):
-                        entry['move_id'] = item['move_id']
-                    if item.get('lot_id'):
-                        entry['lot_id'] = item['lot_id']
-                    exec_lines.append(entry)
-            elif move_lines:
-                for ml in move_lines:
-                    qty = ml.get('quantity')
-                    if qty is None:
-                        qty = ml.get('qty_done')
-                    if qty is None:
-                        prod = ml.get('product_id')
-                        prod_name = prod[1] if isinstance(prod, list) and len(prod) > 1 else str(prod or '')
-                        m_ref = ml.get('move_id')
-                        mid = m_ref[0] if isinstance(m_ref, list) and m_ref else m_ref
-                        parent_m = moves_by_id.get(mid) or {}
-                        uom = parent_m.get('product_uom')
-                        uom_name = uom[1] if isinstance(uom, list) and len(uom) > 1 else ''
-                        demand = parent_m.get('product_uom_qty')
-                        missing_prompts.append(f"- Dòng #{ml['id']} ({prod_name}, nhu cầu lệnh: {demand} {uom_name})".strip())
-                        continue
-                    entry = {'id': ml['id'], 'quantity': float(qty)}
-                    lot = ml.get('lot_id')
-                    if isinstance(lot, list) and lot:
-                        entry['lot_id'] = lot[0]
-                    exec_lines.append(entry)
-            else:
-                for mv in moves:
-                    if mv.get('state') in ('done', 'cancel'):
-                        continue
-                    prod = mv.get('product_id')
-                    prod_name = prod[1] if isinstance(prod, list) and len(prod) > 1 else str(prod or '')
-                    uom = mv.get('product_uom')
-                    uom_name = uom[1] if isinstance(uom, list) and len(uom) > 1 else ''
-                    missing_prompts.append(f"- Lệnh #{mv['id']} ({prod_name}, nhu cầu: {mv.get('product_uom_qty')} {uom_name})".strip())
-
-            if missing_prompts:
-                return [
-                    f"Phiếu {name} chưa có số lượng thực tế cho từng dòng hàng. Vui lòng cung cấp số lượng thực tế (kể cả 0 nếu không giao/nhận) cho:\n"
-                    + "\n".join(missing_prompts)
-                ]
-            if not exec_lines:
-                return [f'Phiếu {name} không có dòng hàng cần thực hiện.']
-
-            # Validate per-move totals against demand to detect partial delivery and require explicit backorder choice.
-            ml_to_move = {}
-            for ml in move_lines:
-                m_ref = ml.get('move_id')
-                mid = m_ref[0] if isinstance(m_ref, list) and m_ref else m_ref
-                if ml.get('id') and mid:
-                    ml_to_move[ml['id']] = mid
-            move_totals: dict[int, float] = {}
-            for entry in exec_lines:
-                mid = entry.get('move_id') or ml_to_move.get(entry.get('id'))
-                if mid:
-                    move_totals[mid] = move_totals.get(mid, 0.0) + float(entry['quantity'])
-            is_partial = any(
-                move_totals.get(mid, 0.0) < float(mv.get('product_uom_qty') or 0)
-                for mid, mv in moves_by_id.items()
-                if mv.get('state') not in ('done', 'cancel')
-            )
-            backorder_choice = params.get('backorder')
-            if is_partial and backorder_choice not in ('create', 'cancel'):
-                return [
-                    f"Phiếu {name} đang giao/nhận một phần so với nhu cầu. "
-                    "Vui lòng chọn cách xử lý phần còn lại (backorder): 'create' (tạo phiếu phần còn lại) hoặc 'cancel' (không tạo phần còn lại)."
-                ]
-            data['lines'] = exec_lines
-            data['options'] = {'backorder': backorder_choice or 'create'}
-        elif action == 'business.stock.return':
-            moves = [mv for mv in (row.get('moves') or []) if mv.get('state') == 'done']
-            if not moves:
-                return [f'Phiếu {name} chưa hoàn tất hoặc không có dòng hàng để trả.']
-            loc = row.get('location_id')
-            loc_id = loc[0] if isinstance(loc, list) and loc else None
-            if not loc_id:
-                return [f'Không xác định được vị trí trả hàng cho phiếu {name}.']
-            ret_lines = []
-            for mv in moves:
-                if mv.get('returnable_quantity') is not None:
-                    qty = float(mv['returnable_quantity'])
-                else:
-                    done_qty = mv.get('quantity') if mv.get('quantity') is not None else (mv.get('product_uom_qty') or 0)
-                    returned = float(mv.get('returned_quantity') or 0)
-                    qty = max(0.0, float(done_qty) - returned)
-                if qty > 0:
-                    ret_lines.append({'move_id': mv['id'], 'quantity': qty})
-            if not ret_lines:
-                return [f'Phiếu {name} không còn số lượng có thể trả hàng.']
-            data['lines'] = ret_lines
-            data['options'] = {'location_id': loc_id}
+        if op in ('validate', 'return'):
+            from app.business.stock_execution import stock_payload
+            try:
+                data.update(stock_payload(row, params))
+            except ValueError as exc:
+                return [str(exc)]
         return await read('business.draft', {'action': 'start', 'business_action': action, 'data': data}, context)
     if tool == 'business.purchase_flow':
         name = str(params.get('purchase_name') or '').strip().upper()
@@ -446,6 +413,12 @@ async def read(tool, params, context):
         if len(matches) != 1 or found.get('has_more'):
             return [found.get('message') or f'Chưa xác định duy nhất đơn mua {name}. Hãy kiểm tra số chứng từ và công ty trên Odoo.']
         row = matches[0]
+        if params.get('target_id') and (
+            row.get('id') != params['target_id'] or row.get('write_date') != params.get('expected_revision')
+            or row.get('state') != params.get('expected_state')
+            or (row.get('company_id') or [None])[0] != params.get('company_id')
+        ):
+            return ['Đơn mua hoặc quyền truy cập đã thay đổi. Hãy xem danh sách mới trước khi tiếp tục.']
         data: dict = {'target_id': row['id']}
         if row.get('company_id'):
             data['company_id'] = row['company_id'][0]
@@ -523,6 +496,14 @@ async def read(tool, params, context):
     action = params.get('action', 'update')
     if action == 'cancel':
         if old and old.get('draft_type') == 'business':
+            pending = confirmation_service.list_pending_confirmations(
+                user_id=context.user_id,
+                chat_id=context.chat_id,
+                telegram_binding_id=context.telegram_binding_id or 'default',
+                owner_key=context.owner_key,
+            )
+            if old.get('draft_id') and any(p.get('draft_id') == old.get('draft_id') for p in pending):
+                return ['Yêu cầu này đang có bản xem trước chờ xác nhận. Vui lòng bấm nút Từ chối trực tiếp trên bản xem trước để hủy yêu cầu.']
             invalidate(context, old)
             store.clear_active_draft(context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, database=context.database)
         return ['Đã hủy nháp nghiệp vụ cục bộ; không hủy chứng từ Odoo.']
@@ -576,8 +557,33 @@ async def read(tool, params, context):
         return ['values phải là object.']
     changed = any(key in incoming_values and incoming_values[key] != previous_values.get(key) for key in ('partner_id', 'pricelist_id', 'currency_id', 'fiscal_position_id', 'picking_type_id', 'location_id', 'location_dest_id'))
     company_changed = 'company_id' in data and data['company_id'] != payload.get('company_id')
-    if company_changed or (changed and business_action != 'business.purchases.create'):
-        payload.pop('lines', None)
+    metadata = {}
+    if business_action in ('business.purchases.create', 'business.stock.create'):
+        previous = old if action == 'update' else {}
+        if params.get('expected_draft_id', previous.get('draft_id')) != previous.get('draft_id'):
+            return ['Nháp đã thay đổi. Hãy xem lại trước khi sửa.']
+        if 'expected_revision' in params and params.get('expected_revision') != previous.get('version'):
+            return ['Nháp đã thay đổi. Hãy xem lại trước khi sửa.']
+        if previous and company_changed and payload.get('lines'):
+            return ['Đổi công ty cần lập nháp mới để kiểm tra lại sản phẩm.']
+        incoming = data.pop('lines', [])
+        if not isinstance(incoming, list) or not all(isinstance(line, dict) for line in incoming):
+            return ['Dòng hàng không hợp lệ.']
+        pending = previous.get('pending_lines', []) if unresolved is None else unresolved
+        try:
+            metadata = patch_lines(previous, payload, incoming, params, context, pending)
+        except ValueError as error:
+            return [str(error)]
+        if params.get('pending_product_query'):
+            metadata['pending_product_query'] = params['pending_product_query']
+        elif not params.get('clear_pending_product') and previous.get('pending_product_query') and not incoming:
+            metadata['pending_product_query'] = previous['pending_product_query']
+        if params.get('pending_supplier_choices'):
+            metadata['pending_supplier_choices'] = list(params['pending_supplier_choices'])
+        elif not incoming_values.get('partner_id') and previous.get('pending_supplier_choices'):
+            metadata['pending_supplier_choices'] = list(previous['pending_supplier_choices'])
+    elif payload.get('lines') and (company_changed or changed or 'lines' in data):
+        return ['Nháp đã có dòng hàng. Hãy kiểm tra lại và lập nháp mới nếu cần thay danh sách.']
     for field in ('values', 'options'):
         if field in data:
             if not isinstance(data[field], dict):
@@ -585,12 +591,17 @@ async def read(tool, params, context):
             payload[field] = {**payload.get(field, {}), **data.pop(field)}
     payload.update(data)
     draft = {'draft_type': 'business', 'business_action': business_action, 'business_data': payload, 'draft_id': (old or {}).get('draft_id') if action == 'update' else None, 'version': 1, 'updated_at': time.time()}
+    draft.update(metadata)
     saved = store.set_active_draft(context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft,
             database=context.database, expected_version=old.get('version') if old else None, expected_draft_id=old.get('draft_id') if old else None)
     if not saved:
         return ['Nháp đã thay đổi ở tác vụ khác; hãy đọc lại trước khi sửa.']
     if old:
         invalidate(context, old)
+    if questions:
+        return questions
+    if saved.get('pending_lines') or saved.get('pending_product_query'):
+        return ['Vui lòng bổ sung dòng sản phẩm còn thiếu trước khi xem trước.']
     if business_action in QUOTE_FLOW_ACTIONS | CHATTER_ACTIONS | PURCHASE_FLOW_ACTIONS | STOCK_FLOW_ACTIONS:
         return await prepare(context)
     return [f"Đã lưu thông tin, phiên bản {saved['version']}. Chưa thay đổi Odoo. Bạn có thể yêu cầu xem trước để kiểm tra trước khi thực hiện."]
@@ -636,6 +647,9 @@ def _lookup_fallback_queries(query: str) -> list[str]:
 
 
 async def _resolve_purchase_lookup(context, kind, query, label, company=None, choose_first=False):
+    choice = re.fullmatch(r'(.+) \[ID (\d+)\]', query)
+    if choice:
+        query = choice[1]
     async def _do_lookup(q):
         lookup = {'kind': kind, 'query': q}
         if company:
@@ -646,6 +660,12 @@ async def _resolve_purchase_lookup(context, kind, query, label, company=None, ch
     if found.get('status') != 'ok':
         return None, found.get('message') or f'Không tra cứu được {label}.'
     items = found.get('items', [])
+    if choice:
+        selected = [item for item in items if item.get('id') == int(choice[2])
+                    and query == (item.get('display_name') or item.get('name'))]
+        if len(selected) == 1:
+            return selected[0]['id'], None
+        return None, f'Lựa chọn {label} đã thay đổi. Hãy tra cứu lại.'
     effective_query = query
     # Smart self-correcting lookup: try relaxed fallback queries before giving up
     if not items and query:
@@ -692,6 +712,8 @@ async def _resolve_purchase_lookup(context, kind, query, label, company=None, ch
         return (exact or items)[0]['id'], None
     pool = (exact or items)[:4]
     names_list = [str(row.get('display_name') or row.get('name')) for row in pool if row.get('display_name') or row.get('name')]
+    if len(set(names_list)) != len(names_list):
+        names_list = [f"{row.get('display_name') or row.get('name')} [ID {row['id']}]" for row in pool]
     if names_list:
         prompt = f'Có nhiều {label} khớp trên Odoo, bạn chọn 1 mục bên dưới:\n' + '\n'.join(f'• {n}' for n in names_list)
         return None, OptionButtonsMessage(prompt, names_list)
@@ -706,10 +728,10 @@ async def _resolve_payment_term(context, query, company=None):
     return None, f'Không tìm thấy điều khoản thanh toán “{query}” trên Odoo.'
 
 
-def _normalize_date_field(value):
+def _normalize_date_field(value, context):
     if not isinstance(value, str) or not value.strip():
         return value
-    return parse_purchase_date(value) or value
+    return parse_purchase_date(value, getattr(context, 'timezone', 'UTC')) or value
 
 
 async def prepare_purchase_draft(params, context):
@@ -724,6 +746,28 @@ async def prepare_purchase_draft(params, context):
     saved = current.get('business_data', {}) if mode == 'update' and current.get('business_action') == 'business.purchases.create' else {}
     if mode not in ('start', 'update') or (mode == 'update' and not saved and current.get('business_action') != 'business.purchases.create'):
         return ['Hãy bắt đầu RFQ mới trước khi bổ sung thông tin.']
+    if mode == 'update':
+        if 'expected_draft_id' in params and params.get('expected_draft_id') != current.get('draft_id'):
+            return ['Nháp đã thay đổi. Hãy xem lại trước khi sửa.']
+        if 'expected_revision' in params and params.get('expected_revision') != current.get('version'):
+            return ['Nháp đã thay đổi. Hãy xem lại trước khi sửa.']
+        target_kind = params.get('expected_target_kind')
+        if target_kind == 'supplier':
+            pending_sup = current.get('pending_supplier_choices') or []
+            if (saved.get('values') or {}).get('partner_id') or (pending_sup and params.get('supplier_query') not in pending_sup):
+                return ['Danh sách nhà cung cấp đang chờ đã thay đổi. Nháp đơn mua vẫn được giữ nguyên; hãy kiểm tra lại trước khi chọn.']
+        elif target_kind == 'product':
+            pending_lines = current.get('pending_lines') or []
+            p_idx = params.get('pending_index', 0)
+            req_lines = params.get('lines') or []
+            if (
+                not pending_lines
+                or type(p_idx) is not int
+                or not 0 <= p_idx < len(pending_lines)
+                or len(req_lines) != 1
+                or (pending_lines[p_idx].get('choices') and req_lines[0].get('product_query') not in pending_lines[p_idx]['choices'])
+            ):
+                return ['Danh sách sản phẩm đang chờ đã thay đổi. Nháp đơn mua vẫn được giữ nguyên; hãy kiểm tra lại trước khi chọn.']
     company = params.get('company_id') or saved.get('company_id')
     choose_first = params.get('choose_first') is True
     supplier = params.get('supplier_query')
@@ -736,7 +780,7 @@ async def prepare_purchase_draft(params, context):
             header_values[field] = str(params[field]).strip()
     for dfield in ('date_order', 'date_planned'):
         if params.get(dfield):
-            header_values[dfield] = _normalize_date_field(params[dfield])
+            header_values[dfield] = _normalize_date_field(params[dfield], context)
 
     data = {'company_id': company} if company else {}
     if lines is not None and (not isinstance(lines, list) or len(lines) > 100 or any(
@@ -750,8 +794,6 @@ async def prepare_purchase_draft(params, context):
 
     # Empty start ("tạo đơn mua mới") -> open local draft and guide user clearly
     pending_product_query = str(params.get('pending_product_query') or '').strip() or None
-    revise_qty = params.get('revise_quantity')
-    revise_price = params.get('revise_price')
     if (
         mode == 'start'
         and supplier is None
@@ -777,14 +819,6 @@ async def prepare_purchase_draft(params, context):
             'Bạn vui lòng cung cấp thông tin để điền vào đơn mua (tối thiểu: nhà cung cấp, sản phẩm và số lượng).'
         ]
 
-    if mode == 'update' and (revise_qty is not None or revise_price is not None) and saved.get('lines') and not lines:
-        revised = copy.deepcopy(saved['lines'])
-        if revise_qty is not None and float(revise_qty) > 0:
-            revised[-1]['quantity'] = float(revise_qty)
-        if revise_price is not None and float(revise_price) >= 0:
-            revised[-1]['price_unit'] = float(revise_price)
-        data['lines'] = revised
-
     jobs = []
     if supplier or (choose_first and not saved.get('values', {}).get('partner_id')):
         jobs.append(('supplier', _resolve_purchase_lookup(context, 'suppliers', supplier or '', 'nhà cung cấp', company=company, choose_first=choose_first)))
@@ -805,72 +839,54 @@ async def prepare_purchase_draft(params, context):
         header_values['currency_id'] = results['currency'][0]
     if header_values:
         data['values'] = header_values
-    if lines is not None and all(results[i][0] is not None for i in range(len(lines))):
-        resolved_lines = []
-        for index, line in enumerate(lines):
-            item = {key: value for key, value in line.items() if key != 'product_query'}
-            if item.get('date_planned'):
-                item['date_planned'] = _normalize_date_field(item['date_planned'])
-            elif header_values.get('date_planned'):
-                item['date_planned'] = header_values['date_planned']
-            item['product_id'] = results[index][0]
-            resolved_lines.append(item)
-        data['lines'] = resolved_lines
+    return await _save_resolved_lines('purchases', current, params, data, results, context)
 
-    messages = [error for _, error in results.values() if error]
-    if messages:
-        # Always persist the purchase draft on start (replacing any stale quotation draft!)
-        # and preserve any already-resolved fields so the user doesn't have to re-enter them.
-        if mode == 'start' or data.get('values') or data.get('lines'):
-            merged = copy.deepcopy(saved) if mode == 'update' else {}
-            if data.get('company_id'):
-                merged['company_id'] = data['company_id']
-            if data.get('values'):
-                merged['values'] = {**merged.get('values', {}), **data['values']}
-            if data.get('lines'):
-                merged['lines'] = data['lines']
-            draft = {
-                'draft_type': 'business', 'business_action': 'business.purchases.create',
-                'business_data': merged, 'draft_id': current.get('draft_id') if mode == 'update' else None,
-                'version': 1, 'updated_at': time.time(),
-            }
-            store.set_active_draft(
-                context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft,
-                database=context.database,
-                expected_version=current.get('version') if mode == 'update' else None,
-                expected_draft_id=current.get('draft_id') if mode == 'update' else None,
-            )
-        if len(messages) == 1 and isinstance(messages[0], OptionButtonsMessage):
-            return [messages[0]]
-        return ['\n'.join(messages)]
 
-    merged_payload = copy.deepcopy(saved) if mode == 'update' else {}
-    if data.get('company_id'):
-        merged_payload['company_id'] = data['company_id']
-    if data.get('values'):
-        merged_payload['values'] = {**merged_payload.get('values', {}), **data['values']}
-    if data.get('lines'):
-        merged_payload['lines'] = data['lines']
-    if pending_product_query and not merged_payload.get('lines'):
-        draft = {
-            'draft_type': 'business',
-            'business_action': 'business.purchases.create',
-            'business_data': merged_payload,
-            'pending_product_query': pending_product_query,
-            'draft_id': current.get('draft_id') if mode == 'update' else None,
-            'version': 1,
-            'updated_at': time.time(),
-        }
-        store.set_active_draft(
-            context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft,
-            database=context.database,
-            expected_version=current.get('version') if mode == 'update' else None,
-            expected_draft_id=current.get('draft_id') if mode == 'update' else None,
-        )
-        missing_sup = not bool((merged_payload.get('values') or {}).get('partner_id'))
-        extra_sup = ' và tên nhà cung cấp' if missing_sup else ''
-        return [f'Đã ghi nhận sản phẩm «{pending_product_query}». Bạn muốn đặt số lượng bao nhiêu{extra_sup}?\nChưa thay đổi Odoo.']
-    return await read('business.draft', {'action': mode, 'business_action': 'business.purchases.create', 'data': data}, context)
+async def _save_resolved_lines(domain, current, params, data, results, context):
+    mode = params.get('action', 'start')
+    previous = current if mode == 'update' else {}
+    pending = list(previous.get('pending_lines', []))
+    lines = params.get('lines') or []
+    if pending and lines:
+        index = params.get('pending_index', 0 if len(pending) == 1 else None)
+        if len(lines) != 1 or type(index) is not int or not 0 <= index < len(pending):
+            return ['Hãy chọn riêng từng dòng chưa xác định.']
+        if results[0][0] is not None:
+            original = pending.pop(index)
+            choices = original.get('choices', [])
+            if choices and lines[0]['product_query'] not in choices:
+                return [OptionButtonsMessage('Hãy chọn đúng sản phẩm đang thiếu.', choices)]
+            lines = [{**original, **lines[0]}]
+    resolved = []
+    for index, line in enumerate(lines):
+        product_id, error = results[index]
+        if error:
+            if not previous.get('pending_lines'):
+                pending.append({**line, 'choices': getattr(error, 'options', [])})
+            continue
+        item = {key: value for key, value in line.items() if key not in ('product_query', 'choices')}
+        if item.get('date_planned'):
+            item['date_planned'] = _normalize_date_field(item['date_planned'], context)
+        elif data.get('values', {}).get('date_planned'):
+            item['date_planned'] = data['values']['date_planned']
+        item['product_id'] = product_id
+        resolved.append(item)
+    if resolved:
+        data['lines'] = resolved
+    questions = [error for _, error in results.values() if error]
+    if pending and not questions:
+        questions.append(OptionButtonsMessage(f"Chọn sản phẩm cho dòng «{pending[0]['product_query']}».", pending[0]['choices']))
+    if query := params.get('pending_product_query'):
+        questions.append(f'Đã ghi nhận sản phẩm «{query}». Bạn muốn đặt số lượng bao nhiêu? Chưa thay đổi Odoo.')
+    update = {**params, 'action': mode, 'business_action': f'business.{domain}.create', 'data': data}
+    if 'supplier' in results and results['supplier'][0] is None:
+        sup_opts = getattr(results['supplier'][1], 'options', None)
+        if sup_opts:
+            update['pending_supplier_choices'] = list(sup_opts)
+    if previous:
+        update.setdefault('expected_revision', previous.get('version'))
+        update.setdefault('expected_draft_id', previous.get('draft_id'))
+    return await read('business.draft', update, context, unresolved=pending, questions=questions)
 
 
 async def prepare_purchase_update(params, context):
@@ -886,6 +902,8 @@ async def prepare_purchase_update(params, context):
     if len(matches) != 1 or found.get('has_more'):
         return [found.get('message') or f'Chưa xác định duy nhất đơn mua {name}. Hãy kiểm tra số chứng từ trên Odoo.']
     row = matches[0]
+    if 'expected_revision' in params and params['expected_revision'] != row.get('write_date'):
+        return ['Đơn mua đã thay đổi. Hãy kiểm tra lại trước khi sửa.']
     po_company = company or (row['company_id'][0] if isinstance(row.get('company_id'), list) and row['company_id'] else None)
     data: dict = {'target_id': row['id']}
     if po_company:
@@ -897,7 +915,7 @@ async def prepare_purchase_update(params, context):
             values[field] = str(params[field]).strip()
     for dfield in ('date_order', 'date_planned'):
         if params.get(dfield):
-            values[dfield] = _normalize_date_field(params[dfield])
+            values[dfield] = _normalize_date_field(params[dfield], context)
     if params.get('payment_term_query'):
         term_id, err = await _resolve_payment_term(context, params['payment_term_query'], company=po_company)
         if err:
@@ -917,10 +935,17 @@ async def prepare_purchase_update(params, context):
             prod_id, err = await _resolve_purchase_lookup(context, 'purchase_products', prod_query, 'sản phẩm', company=po_company)
             if err:
                 return [err]
-            matched_existing = next(
-                (el for el in existing_lines if isinstance(el.get('product_id'), list) and el['product_id'] and el['product_id'][0] == prod_id),
-                None,
-            )
+            matches = [el for el in existing_lines if isinstance(el.get('product_id'), list)
+                       and el['product_id'] and el['product_id'][0] == prod_id]
+            if 'id' in req_line:
+                matches = [el for el in matches if type(req_line['id']) is int and el['id'] == req_line['id']]
+                if not matches:
+                    return ['ID dòng không khớp chứng từ và sản phẩm. Hãy xem lại.']
+            if len(matches) > 1 or (row.get('has_more_lines') and 'id' not in req_line):
+                return ['Hãy chọn ID dòng cụ thể trên chứng từ.\n' + describe(matches)]
+            matched_existing = matches[0] if matches else None
+            if matched_existing and any(line.get('id') == matched_existing['id'] for line in updated_lines):
+                return ['Mỗi dòng chỉ được sửa hoặc xóa một lần.']
             if req_line.get('remove'):
                 if not matched_existing:
                     return [f'Không tìm thấy dòng sản phẩm “{prod_query}” trên {name} để xóa.']
@@ -939,9 +964,9 @@ async def prepare_purchase_update(params, context):
             raw_taxes = (matched_existing or {}).get('tax_ids') or (matched_existing or {}).get('taxes_id') or []
             uom = (matched_existing or {}).get('product_uom_id') or (matched_existing or {}).get('product_uom')
             uom_id = uom[0] if isinstance(uom, list) and uom else None
-            planned = _normalize_date_field(req_line.get('date_planned')) or (matched_existing or {}).get('date_planned') or values.get('date_planned')
+            planned = _normalize_date_field(req_line.get('date_planned'), context) or (matched_existing or {}).get('date_planned') or values.get('date_planned')
             if planned and isinstance(planned, str) and '+' not in planned and 'Z' not in planned:
-                planned = _normalize_date_field(planned)
+                planned = parse_purchase_date(planned) or planned  # Existing Odoo timestamps are UTC.
             line_payload: dict = {
                 'product_id': prod_id,
                 'quantity': qty,
@@ -1002,7 +1027,7 @@ async def prepare_stock_draft(params, context):
         if params.get(field):
             header_values[field] = str(params[field]).strip()
     if params.get('scheduled_date'):
-        header_values['scheduled_date'] = _normalize_date_field(params['scheduled_date'])
+        header_values['scheduled_date'] = _normalize_date_field(params['scheduled_date'], context)
 
     partner_query = params.get('partner_query')
     lines = params.get('lines')
@@ -1014,7 +1039,6 @@ async def prepare_stock_draft(params, context):
 
     op_label = {'outgoing': 'phiếu giao hàng', 'incoming': 'phiếu nhập kho', 'internal': 'phiếu chuyển kho'}.get(op_type, 'phiếu kho')
     pending_product_query = str(params.get('pending_product_query') or '').strip() or None
-    revise_qty = params.get('revise_quantity')
     if mode == 'start' and not partner_query and not lines and not pending_product_query:
         draft_data = {**data, 'values': header_values}
         draft = {'draft_type': 'business', 'business_action': 'business.stock.create', 'business_data': draft_data, 'draft_id': None, 'version': 1, 'updated_at': time.time()}
@@ -1030,11 +1054,6 @@ async def prepare_stock_draft(params, context):
             f'Bạn vui lòng cung cấp thông tin để điền vào {op_label} (tối thiểu: đối tác, sản phẩm và số lượng).'
         ]
 
-    if mode == 'update' and revise_qty is not None and float(revise_qty) > 0 and saved.get('lines') and not lines:
-        revised = copy.deepcopy(saved['lines'])
-        revised[-1]['quantity'] = float(revise_qty)
-        data['lines'] = revised
-
     jobs = []
     if partner_query:
         jobs.append(('partner', _resolve_purchase_lookup(context, 'contacts', partner_query, 'đối tác', company=company)))
@@ -1046,55 +1065,7 @@ async def prepare_stock_draft(params, context):
         header_values['partner_id'] = results['partner'][0]
     if header_values:
         data['values'] = header_values
-    if lines is not None and all(results[i][0] is not None for i in range(len(lines))):
-        data['lines'] = [{'product_id': results[i][0], 'quantity': lines[i]['quantity']} for i in range(len(lines))]
-
-    messages = [error for _, error in results.values() if error]
-    if messages:
-        merged = copy.deepcopy(saved) if mode == 'update' else {}
-        if data.get('company_id'):
-            merged['company_id'] = data['company_id']
-        if data.get('values'):
-            merged['values'] = {**merged.get('values', {}), **data['values']}
-        if data.get('lines'):
-            merged['lines'] = data['lines']
-        draft = {
-            'draft_type': 'business', 'business_action': 'business.stock.create',
-            'business_data': merged, 'draft_id': current.get('draft_id') if mode == 'update' else None,
-            'version': 1, 'updated_at': time.time(),
-        }
-        store.set_active_draft(
-            context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft,
-            database=context.database,
-            expected_version=current.get('version') if mode == 'update' else None,
-            expected_draft_id=current.get('draft_id') if mode == 'update' else None,
-        )
-        if len(messages) == 1 and isinstance(messages[0], OptionButtonsMessage):
-            return [messages[0]]
-        return ['\n'.join(messages)]
-    if pending_product_query and not data.get('lines') and not saved.get('lines'):
-        merged = copy.deepcopy(saved) if mode == 'update' else {}
-        if data.get('company_id'):
-            merged['company_id'] = data['company_id']
-        if data.get('values'):
-            merged['values'] = {**merged.get('values', {}), **data['values']}
-        draft = {
-            'draft_type': 'business',
-            'business_action': 'business.stock.create',
-            'business_data': merged,
-            'pending_product_query': pending_product_query,
-            'draft_id': current.get('draft_id') if mode == 'update' else None,
-            'version': 1,
-            'updated_at': time.time(),
-        }
-        store.set_active_draft(
-            context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, draft,
-            database=context.database,
-            expected_version=current.get('version') if mode == 'update' else None,
-            expected_draft_id=current.get('draft_id') if mode == 'update' else None,
-        )
-        return [f'Đã ghi nhận sản phẩm «{pending_product_query}» cho {op_label}. Bạn muốn nhập số lượng bao nhiêu?\nChưa thay đổi Odoo.']
-    return await read('business.draft', {'action': mode, 'business_action': 'business.stock.create', 'data': data}, context)
+    return await _save_resolved_lines('stock', current, params, data, results, context)
 
 
 def invalidate(context, draft):
@@ -1125,7 +1096,22 @@ _STOCK_CREATE_FIELDS: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def preview_text(preview, *, business_action: str | None = None):
+def _local_time(value, timezone):
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    if not timezone or not isinstance(value, str) or len(value) <= 10:
+        return value
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(ZoneInfo(timezone)).strftime("%Y-%m-%d %H:%M %z")
+    except (ValueError, OverflowError, ZoneInfoNotFoundError):
+        return value
+
+
+def preview_text(preview, *, business_action: str | None = None, timezone=None):
     lines = [str(preview.get('title', 'Xem trước thao tác Odoo'))]
     if preview.get('company_name'):
         lines.append('Công ty: ' + str(preview['company_name']))
@@ -1136,6 +1122,10 @@ def preview_text(preview, *, business_action: str | None = None):
         else:
             lines.append('Bản ghi: ' + str(target.get('display_name') or target.get('name') or target.get('id')) + ' (ID ' + str(target.get('id')) + ')')
     changes = preview.get('changes', [])
+    if preview.get('lines') and target:
+        for key, caption in [('partner_id', 'Đối tác'), ('amount_total', 'Tổng tiền'), ('amount_tax', 'Thuế')]:
+            if key in target:
+                lines.append(f'{caption} trước khi sửa: {target[key]}')
     if 'approval_state' in preview:
         states = {'not_requested': 'Chưa yêu cầu duyệt', 'pending': 'Chờ cấp trên duyệt', 'approved': 'Đã duyệt', 'rejected': 'Đã từ chối'}
         lines.append('Duyệt nội bộ: ' + states.get(preview['approval_state'], 'Chưa xác minh'))
@@ -1160,7 +1150,7 @@ def preview_text(preview, *, business_action: str | None = None):
         if business_action == 'business.purchases.create' and isinstance(preview.get('lines'), list):
             for it in preview['lines']:
                 if isinstance(it, dict) and it.get('date_planned'):
-                    line_date_planned = str(it['date_planned'])[:10]
+                    line_date_planned = (_local_time(it['date_planned'], timezone) if timezone else str(it['date_planned'])[:10])
                     break
         shown: set[str] = {'company_id'}
         for fname, flabel, placeholder in checklist_spec:
@@ -1169,6 +1159,8 @@ def preview_text(preview, *, business_action: str | None = None):
             val = chg.get('after') if chg is not None else None
             if val in (None, '', False) and fname == 'date_planned' and line_date_planned:
                 val = line_date_planned
+            elif fname in ('date_order', 'date_planned', 'scheduled_date'):
+                val = _local_time(val, timezone)
             display = str(val).strip() if val not in (None, '', False) else placeholder
             lines.append(f"- {flabel}: {display}")
         for chg in changes:
@@ -1186,18 +1178,22 @@ def preview_text(preview, *, business_action: str | None = None):
             label = change.get('label') or change.get('field')
             before = change.get('before')
             after = change.get('after')
+            if change.get('field') in ('date_order', 'date_planned', 'scheduled_date'):
+                before, after = _local_time(before, timezone), _local_time(after, timezone)
             if before is None:
                 lines.append(f"{label}: {after}")
             else:
                 lines.append(f"{label}: {before} → {after}")
     elif changes:
         lines.append('Thay đổi: ' + json.dumps(changes, ensure_ascii=False, default=str))
-    for key, label in {'affected_variant_ids': 'Biến thể cùng bị ảnh hưởng', 'lines': 'Sản phẩm & số lượng', 'recipients': 'Người nhận', 'subject': 'Tiêu đề', 'body': 'Nội dung', 'attachments': 'File đính kèm', 'activity_type': 'Loại hoạt động', 'summary': 'Tóm tắt', 'date_deadline': 'Ngày đến hạn', 'start': 'Bắt đầu', 'stop': 'Kết thúc', 'assignee': 'Phân công cho', 'attendees': 'Người tham dự', 'execution_lines': 'Số lượng thực hiện', 'backorder': 'Phần còn lại', 'return_lines': 'Dòng trả hàng', 'destination': 'Vị trí đích', 'before_quantity': 'Tồn trước', 'counted_quantity': 'Số kiểm kê', 'difference': 'Chênh lệch', 'conversion': 'Chuyển đổi CRM', 'lost_reason': 'Lý do thua', 'feedback': 'Kết quả hoạt động', 'notice': 'Lưu ý'}.items():
+    for key, label in {'affected_variant_ids': 'Biến thể cùng bị ảnh hưởng', 'lines': 'Sản phẩm & số lượng', 'recipients': 'Người nhận', 'mentions': 'Tag người liên quan', 'subject': 'Tiêu đề', 'body': 'Nội dung', 'attachments': 'File đính kèm', 'activity_type': 'Loại hoạt động', 'summary': 'Tóm tắt', 'date_deadline': 'Ngày đến hạn', 'start': 'Bắt đầu', 'stop': 'Kết thúc', 'assignee': 'Phân công cho', 'attendees': 'Người tham dự', 'execution_lines': 'Số lượng thực hiện', 'backorder': 'Phần còn lại', 'return_lines': 'Dòng trả hàng', 'destination': 'Vị trí đích', 'before_quantity': 'Tồn trước', 'counted_quantity': 'Số kiểm kê', 'difference': 'Chênh lệch', 'conversion': 'Chuyển đổi CRM', 'lost_reason': 'Lý do thua', 'feedback': 'Kết quả hoạt động', 'notice': 'Lưu ý'}.items():
         if key in preview and preview[key] is not None:
             value = preview[key]
             if key == 'lines' and isinstance(value, list) and all(isinstance(item, dict) for item in value):
                 lines.append(label + ':')
                 for idx, item in enumerate(value, 1):
+                    if item.get('before'):
+                        lines.append('Trước khi sửa · ' + describe([item['before']]))
                     if item.get('remove_line_id'):
                         lines.append(f"- Xóa dòng ID {item['remove_line_id']}")
                         continue
@@ -1220,7 +1216,7 @@ def preview_text(preview, *, business_action: str | None = None):
                     lines.append(f"- {prod_name} - {qty_str}{unit}{extra_suffix}")
                 # If not rendered via checklist_spec (e.g., update preview), show Ngày nhận on its own line
                 if not checklist_spec:
-                    line_dates = [str(it['date_planned'])[:10] for it in value if isinstance(it, dict) and it.get('date_planned')]
+                    line_dates = [(_local_time(it['date_planned'], timezone) if timezone else str(it['date_planned'])[:10]) for it in value if isinstance(it, dict) and it.get('date_planned')]
                     if line_dates:
                         lines.append(f"- Ngày nhận hàng dự kiến: {', '.join(dict.fromkeys(line_dates))}")
             elif key == 'recipients' and isinstance(value, list) and all(isinstance(item, dict) for item in value):
@@ -1229,6 +1225,8 @@ def preview_text(preview, *, business_action: str | None = None):
                     for item in value
                 )
                 lines.append(f"{label}: {formatted_rec}")
+            elif key == 'mentions' and isinstance(value, list):
+                lines.append(f"{label}: " + ", ".join(f"@{item}" for item in value))
             elif key in ('execution_lines', 'return_lines') and isinstance(value, list) and all(isinstance(item, dict) for item in value):
                 lines.append(label + ':')
                 for idx, item in enumerate(value, 1):
@@ -1254,6 +1252,8 @@ async def prepare(context):
         return ['Chưa có nháp nghiệp vụ.']
     if not allowed_action(get_settings(), draft.get('business_action')):
         return ['Thao tác này chưa được bật.']
+    if draft.get('pending_lines') or draft.get('pending_product_query'):
+        return ['Vui lòng bổ sung dòng sản phẩm còn thiếu trước khi xem trước.']
     response = await request(context, 'POST', 'business/prepare', {'action': draft['business_action'], 'payload': draft['business_data']})
     if response.get('status') == 'needs_information':
         remember(context, 'business_missing', {'action': draft['business_action'], 'requirements': response.get('requirements', [])})
@@ -1272,7 +1272,8 @@ async def prepare(context):
         return ['\n'.join(lines) + '\nChưa thay đổi Odoo.']
     if response.get('status') != 'ready' or not response.get('prepared_id'):
         return format_result(response)
-    text = preview_text(response['preview'], business_action=draft.get('business_action'))
+    text = preview_text(response['preview'], business_action=draft.get('business_action'),
+                        timezone=getattr(context, 'timezone', None))
     if len(text) > 18000:
         return ['Bản xem trước quá dài để kiểm tra đầy đủ trong chat; hãy giảm số dòng. Chưa tạo xác nhận.']
     # Invalidate older approvals even if the same draft was previewed twice.
@@ -1293,7 +1294,7 @@ Tra cứu bằng business.lookup, cho người dùng chọn nếu trùng tên. K
 Hỏi theo missing từ Gateway. Dòng bán/mua dùng product_id, quantity, price_unit, price_confirmed=true khi người dùng chốt, tax_ids ([] nghĩa là không thuế), uom_id; dòng mua cần date_planned.
 Sửa dòng hàng cần id thật, remove=true để xóa đúng dòng; không gửi command ORM. Thay product/đối tác/tiền tệ cần chốt lại giá, thuế và đơn vị.
 Gửi email là sales.send/purchases.send riêng: options.recipient_ids,subject,body,attachment_ids. Không tự thêm người nhận/file hoặc suy ra email đã đến nơi từ trạng thái submitted.
-Kho validate cần mọi dòng thực hiện lines={id,quantity,lot_id} và options.backorder=create/cancel; return cần lines={move_id,quantity}, options.location_id; inventory cần target_id quant và options.counted_quantity.
+Kho validate cần số lượng người dùng nêu cho mọi dòng lines={id,quantity,lot_id}, chỉ khi giao thiếu mới hỏi backorder=create/cancel; return cần lines={move_id,quantity}, options.location_id; inventory cần target_id quant và options.counted_quantity.
 Ghi chú cần target_kind và target_id, options.body. Hoạt động create dùng values.res_model_id (tra cứu models),res_id,activity_type_id,user_id,date_deadline; done dùng options.feedback.
 CRM convert dùng options.partner_action=exist/create,partner_id khi chọn exist,user_id/team_id nếu được chọn. Không gộp lead tự động.
 Khi kết quả awaiting_input/unknown_result: thông báo phần đã làm và phần còn thiếu; không chạy lại thao tác hoặc tạo operation mới. Chỉ tiếp tục bằng token Gateway cấp hoặc hướng dẫn mở Odoo.

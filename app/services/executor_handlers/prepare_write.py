@@ -1,6 +1,7 @@
 """Local draft persistence and write previews."""
 
 import sqlite3
+import re
 import unicodedata
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -30,7 +31,9 @@ def _resolve_candidate(
     valid = [c for c in candidates if isinstance(c, dict) and c.get("id") is not None]
     if not valid:
         return None, []
-    if item_index is not None and 1 <= item_index <= len(valid):
+    if item_index is not None:
+        if not 1 <= item_index <= len(valid):
+            return None, []
         return valid[item_index - 1], []
     q = _fold_text(query or "")
     if q.isdigit():
@@ -67,6 +70,43 @@ class PrepareWriteHandler:
     ) -> list[str]:
         if not intent.draft:
             return ["⚠️ Yêu cầu bản nháp không hợp lệ (thiếu payload)."]
+
+        if intent.draft.draft_action == "cancel":
+            existing = self.conversation_history_store.get_active_draft(
+                context.tenant,
+                context.user_id,
+                chat_id,
+                context.telegram_binding_id,
+                database=context.database,
+            )
+            if isinstance(existing, dict) and existing.get("draft_id"):
+                pending = self.confirmation_service.list_pending_confirmations(
+                    user_id=context.user_id,
+                    chat_id=chat_id,
+                    telegram_binding_id=context.telegram_binding_id or "default",
+                    owner_key=context.owner_key,
+                )
+                if any(p.get("draft_id") == existing.get("draft_id") for p in pending):
+                    return ["Bản nháp đang có bản xem trước chờ xác nhận. Vui lòng bấm nút Từ chối trực tiếp trên bản xem trước để hủy yêu cầu."]
+                self.confirmation_service.cancel_pending_draft_confirmations(
+                    user_id=context.user_id,
+                    chat_id=chat_id,
+                    telegram_binding_id=context.telegram_binding_id or "default",
+                    draft_id=existing["draft_id"],
+                )
+            self.conversation_history_store.clear_active_draft(
+                context.tenant,
+                context.user_id,
+                chat_id,
+                context.telegram_binding_id,
+                database=context.database,
+            )
+            dtype = (existing or {}).get("draft_type") or intent.draft.draft_type
+            return [
+                "Đã hủy bản nháp công việc hiện tại."
+                if dtype == "task"
+                else "Đã hủy bản nháp email hiện tại."
+            ]
 
         draft_dict = intent.draft.model_dump()
         saved = self.conversation_history_store.set_active_draft(
@@ -111,6 +151,16 @@ class PrepareWriteHandler:
 
         from app.services.confirmation_service import OptionButtonsMessage
 
+        if saved.get("draft_type") == "task":
+            title = saved.get("subject") or body or "Không tiêu đề"
+            task_text = (
+                f"📋 **Bản nháp công việc (v{ver}) đã được lưu:**\n"
+                f"• Tiêu đề: {title}\n"
+                + (f"• Nội dung: {body}\n\n" if body and body != title else "\n")
+                + "Bạn có thể nhắn yêu cầu chỉnh sửa hoặc bấm nút bên dưới để hủy bản nháp."
+            )
+            return [OptionButtonsMessage(task_text, ["Hủy bản nháp"])]
+
         draft_text = (
             f"📝 **Bản nháp email (v{ver}) đã được lưu:**\n"
             f"• Người nhận: `{rec}`\n"
@@ -151,15 +201,38 @@ class PrepareWriteHandler:
 
         if tool_name in ('crm.leads.create', 'crm.create', 'crm.leads.update', 'crm.update', 'crm.write'):
             from app.core.config import get_settings
+            creating = tool_name in ('crm.leads.create', 'crm.create')
+            values = dict(intent.parameters)
+            target_id = values.pop('lead_id', None) or values.pop('id', None)
+            if creating and (target_id or re.search(r'\b(?:sua|cap nhat|chinh sua|thay doi|doi|update)\b',
+                                                     _fold_text(getattr(context, 'user_text', '')))):
+                return ['Bạn muốn sửa cơ hội CRM nào? Hãy cho biết tên hoặc ID hiện có.']
+            if not creating and not target_id:
+                query = values.pop('query', None) or values.pop('name', None)
+                if not query or not context.has_permission('crm.read'):
+                    return ['Cần ID cơ hội hoặc tên và quyền tra cứu CRM để cập nhật.']
+                try:
+                    response = await self.crm_provider.search_leads(user_id=context.user_id, search_term=str(query))
+                except Exception:
+                    return ['Chưa xác minh được cơ hội trên Odoo. Hãy tra cứu lại trước khi sửa.']
+                candidates = response if isinstance(response, list) else (response or {}).get('leads', [])
+                matches = [item for item in candidates if item.get('id') and
+                           _fold_text(item.get('name')) == _fold_text(str(query))]
+                if not matches:
+                    return ['Không tìm thấy cơ hội CRM khớp chính xác. Hãy kiểm tra tên hoặc ID.']
+                if len(matches) != 1 or len(candidates) >= 5 or (isinstance(response, dict) and response.get('has_more')):
+                    options = [f"Sửa cơ hội CRM ID {item['id']}" for item in matches[:4]]
+                    return [OptionButtonsMessage("Hãy chọn ID cơ hội CRM cần sửa.", options)]
+                target_id = matches[0]['id']
+                if not values:
+                    return ['Bạn muốn sửa trường nào của cơ hội CRM này?']
             if get_settings().ENABLE_BUSINESS_ACTIONS:
                 from app.business.operations import read as operation_read, prepare as prepare_operation
-                values = dict(intent.parameters)
-                target_id = values.pop('lead_id', None)
                 if 'email' in values:
                     values['email_from'] = values.pop('email')
                 if 'stage_id' in values and len(values) > 1:
                     return ['Chuyển giai đoạn và sửa thông tin cần hai bản xem trước riêng. Hãy chọn thao tác muốn làm trước.']
-                operation = 'stage' if 'stage_id' in values else 'update' if target_id else 'create'
+                operation = 'create' if creating else 'stage' if 'stage_id' in values else 'update'
                 data = {'values': values}
                 if target_id:
                     data['target_id'] = target_id
@@ -167,12 +240,31 @@ class PrepareWriteHandler:
                 if (self.conversation_history_store.get_session(context.tenant, context.user_id, chat_id, context.telegram_binding_id, database=context.database).get('active_draft') or {}).get('business_action') != f'business.crm.{operation}':
                     return messages
                 return await prepare_operation(context)
+            if not creating:
+                tool_name = 'crm.leads.update'
+                intent = intent.model_copy(update={'parameters': dict(values, lead_id=target_id)})
 
         if tool_name == "sales.quotation.preview":
             from app.business.workflow import prepare as prepare_quote
             return await prepare_quote(context)
 
         # Chuẩn hóa tham số tại adapter
+        pin = {}
+        account_label = ""
+        if tool_name.startswith(("calendar.", "gmail.", "workspace.")):
+            if not context.google_account_id or not context.google_selection_version or not context.google_account_email:
+                return ["Hãy kết nối và chọn tài khoản Google trước khi xem lại thao tác."]
+            attendees = intent.parameters.get("attendees")
+            if attendees is not None and (
+                not isinstance(attendees, list) or not all(isinstance(address, str) for address in attendees)
+            ):
+                return ["Hãy nhập danh sách địa chỉ email của khách mời."]
+            pin = {"google_account_id": context.google_account_id,
+                   "google_selection_version": context.google_selection_version}
+            account_label = f"Tài khoản Google: {context.google_account_email}\n"
+            intent = intent.model_copy(update={"parameters": {
+                k: v for k, v in intent.parameters.items() if k not in pin
+            }})
         params = self._normalize_write_parameters(intent.parameters)
         binding_id = context.telegram_binding_id or "default"
 
@@ -212,11 +304,15 @@ class PrepareWriteHandler:
                 preview = await self.gateway_client.workspace_prepare(context.user_id, service_name, ws_params)
                 if preview.get("status") != "OK":
                     return format_result(service_name, preview)
+                selected = preview.get("executing_account") or {}
+                if (selected.get("id") != context.google_account_id
+                        or selected.get("selection_version") != context.google_selection_version):
+                    return ["Tài khoản Google đã thay đổi. Hãy tạo lại bản xem trước."]
                 _, text = self.confirmation_service.create_confirmation(
                     user_id=context.user_id, chat_id=chat_id, telegram_binding_id=binding_id,
                     telegram_user_id=context.telegram_user_id, owner_key=context.owner_key,
                     action=tool_name, arguments=preview["arguments"], target_snapshot=preview.get("snapshot"),
-                    preview_text=display,
+                    preview_text=account_label + display, google_pin=pin,
                 )
                 return [text]
             except (ValueError, KeyError, TypeError) as exc:
@@ -403,8 +499,12 @@ class PrepareWriteHandler:
                     "start_time": start_dt.isoformat(),
                     "end_time": end_dt.isoformat(),
                     "description": params.get("description", ""),
+                    "attendees": params.get("attendees") or [],
                 },
-                preview_text=(
+                google_pin=pin,
+                preview_text=account_label + (
+                    f"• Khách mời: {', '.join(params.get('attendees') or []) or 'Không có'}\n"
+                    f"• Mô tả: {params.get('description') or ''}\n"
                     f"📅 **Bản xem trước tạo sự kiện Lịch Google:**\n"
                     f"• Tiêu đề: {summary}\n"
                     f"• Bắt đầu: {start_dt.strftime('%H:%M %d/%m/%Y')}\n"
@@ -514,6 +614,10 @@ class PrepareWriteHandler:
             else:
                 diff_lines.append(f"• Thời gian: {old_start} - {old_end}")
 
+            if "attendees" in params:
+                diff_lines.append(f"• Khách mời: {', '.join(params['attendees'] or []) or 'Không có'}")
+            if "description" in params:
+                diff_lines.append(f"• Mô tả: {params['description']}")
             target_snap_data = {
                 "event_id": event_id,
                 "summary": old_summary,
@@ -528,7 +632,8 @@ class PrepareWriteHandler:
                 telegram_binding_id=binding_id,
                 action="calendar.update",
                 arguments=params,
-                preview_text="\n".join(diff_lines),
+                google_pin=pin,
+                preview_text=account_label + "\n".join(diff_lines),
                 owner_key=context.owner_key,
                 target_snapshot=target_snap_data,
                 telegram_user_id=context.telegram_user_id,
@@ -560,7 +665,8 @@ class PrepareWriteHandler:
                 telegram_binding_id=binding_id,
                 action="gmail.send",
                 arguments={"to": to_addr, "subject": subj, "body": body},
-                preview_text=(
+                google_pin=pin,
+                preview_text=account_label + (
                     f"✉️ **Bản xem trước gửi thư Gmail:**\n"
                     f"• Người nhận: `{to_addr}`\n"
                     f"• Tiêu đề: {subj}\n"

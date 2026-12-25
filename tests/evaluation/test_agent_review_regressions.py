@@ -49,6 +49,7 @@ def agent_test_env(tmp_path):
     client = TestClient(app)
 
     mock_user = {
+        "google_account_id": 11, "google_selection_version": 3, "google_account_email": "a@example.test",
         "user_id": 100,
         "tenant": "https://erp.regression.local",
         "database": "reg_db",

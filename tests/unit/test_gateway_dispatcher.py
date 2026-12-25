@@ -10,6 +10,7 @@ from app.main import create_application
 @pytest.fixture
 def gateway_settings():
     return Settings(
+        _env_file=None,
         INTEGRATION_MODE="gateway",
         GATEWAY_TO_AGENT_SECRET="gateway_secret_for_dispatcher_tests_min_32",
         AGENT_TO_GATEWAY_SECRET="agent_secret_for_dispatcher_tests_min_32",
@@ -188,13 +189,17 @@ async def test_dispatcher_blocks_unsupported_intents_before_execution(client, ga
 
     with patch("app.services.gateway_client.gateway_client.resolve_identity", new_callable=AsyncMock) as mock_res:
         mock_res.return_value = MOCK_USER
-        with patch("app.assistant.company_assistant.CompanyAssistant.handle_user_turn") as mock_turn:
-            resp = client.post("/internal/v1/telegram/turn", json=payload, headers=headers)
-            assert resp.status_code == 200
-            data = resp.json()
-            msg = data["messages"][0]
-            assert 'chưa được hỗ trợ' in msg
-            mock_turn.assert_not_called()
+        with patch(
+            "app.services.natural_pipeline.NaturalPipeline._call_gemini_raw",
+            new=AsyncMock(return_value='{"intent_type":"unsupported"}'),
+        ):
+            with patch("app.assistant.company_assistant.CompanyAssistant.handle_user_turn") as mock_turn:
+                resp = client.post("/internal/v1/telegram/turn", json=payload, headers=headers)
+                assert resp.status_code == 200
+                data = resp.json()
+                msg = data["messages"][0]
+                assert 'chưa được hỗ trợ' in msg or 'ngoài phạm vi hỗ trợ' in msg
+                mock_turn.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -207,6 +207,96 @@ class ReadHandler:
         params = dict(intent.parameters)
         timeout = max(1.0, min(10.0, remaining_time - 1.0))
 
+        if tool_name == "telegram.file.read":
+            query = (params.get("query") or "").strip() or "Tóm tắt nội dung chính của tệp này."
+            docs = params.get("_uploaded_docs")
+            if not docs:
+                session = self.conversation_history_store.get_session(
+                    context.tenant,
+                    context.user_id,
+                    chat_id,
+                    context.telegram_binding_id,
+                    context.database,
+                )
+                docs = (session.get("last_read") or {}).get("telegram_uploaded_file") or []
+            if not isinstance(docs, list) or not docs:
+                return ["Chưa có tệp nào được gửi trong phiên này. Bạn hãy gửi tệp PDF, Word, Excel, CSV hoặc TXT trực tiếp vào chat Telegram nhé."]
+            readable = [
+                d for d in docs
+                if isinstance(d, dict)
+                and str(d.get("text_content") or "").strip()
+                and not str(d.get("text_content") or "").startswith("(Không trích xuất được văn bản")
+                and not str(d.get("text_content") or "").startswith("(Lỗi trích xuất:")
+            ]
+            if not readable:
+                names = ", ".join(str(d.get("filename") or "tệp") for d in docs if isinstance(d, dict))
+                summaries = "; ".join(str(d.get("text_content") or d.get("summary") or "") for d in docs if isinstance(d, dict))
+                return [f"Đã nhận tệp {names} nhưng chưa đọc được nội dung chữ ({summaries})."]
+
+            context_parts = []
+            filenames = []
+            for d in readable:
+                fname = str(d.get("filename") or "Tệp đính kèm")
+                filenames.append(fname)
+                summary = str(d.get("summary") or "").strip()
+                header = f"Tệp: {fname}" + (f" ({summary})" if summary else "")
+                context_parts.append(f"{header}\n{str(d.get('text_content') or '')[:8000]}")
+            context_text = "\n\n---\n\n".join(context_parts)
+
+            from google import genai
+            from google.genai import types
+            from app.core.config import get_settings
+            from app.knowledge.rag import (
+                GENERATION_TIMEOUT,
+                _chat_completion,
+                _configured_provider,
+                _gemini_completion,
+                _model_name,
+            )
+
+            settings = get_settings()
+            system_instruction = (
+                "Bạn là trợ lý doanh nghiệp trả lời dựa trên tệp tài liệu người dùng vừa gửi qua Telegram.\n"
+                "1. CHỈ sử dụng thông tin có thật trong <document>; giữ nguyên chính xác con số, tên khách hàng, tên sản phẩm, số lượng, đơn giá, ngày tháng.\n"
+                "2. Nếu <document> không chứa thông tin người dùng hỏi -> nói rõ là không thấy trong tệp, tuyệt đối không bịa.\n"
+                "3. Đi thẳng vào nội dung, trình bày ngắn gọn, rõ ràng dễ đọc trên điện thoại; không viết thẻ [Nguồn [...]]."
+            )
+            prompt = f"Yêu cầu: {query}\n\n<document>\n{context_text}\n</document>"
+            try:
+                provider, key = _configured_provider(settings)
+                model = _model_name(settings, provider, explicit_client=False)
+                if provider == "gemini":
+                    ai_client = genai.Client(
+                        api_key=key,
+                        http_options=types.HttpOptions(
+                            timeout=int(GENERATION_TIMEOUT * 1000),
+                            retry_options=types.HttpRetryOptions(attempts=1),
+                        ),
+                    )
+                    try:
+                        answer, _ = await _gemini_completion(ai_client, model, system_instruction, prompt)
+                    except Exception:
+                        groq_key = getattr(settings, "GROQ_API_KEY", None)
+                        if not (isinstance(groq_key, str) and groq_key.strip()):
+                            raise
+                        groq_model = _model_name(settings, "groq", explicit_client=False)
+                        answer, _ = await _chat_completion(
+                            settings, "groq", groq_key.strip(), groq_model, system_instruction, prompt
+                        )
+                else:
+                    answer, _ = await _chat_completion(settings, provider, key, model, system_instruction, prompt)
+            except Exception as exc:
+                logger.warning("Failed reading uploaded Telegram file via LLM: %s", type(exc).__name__)
+                return [f"Đã đọc được tệp {', '.join(filenames)} nhưng dịch vụ AI tạm thời không phản hồi được. Vui lòng thử lại sau."]
+
+            clean_ans = (answer or "").strip() or "Chưa tổng hợp được nội dung từ tệp."
+            unique_names = list(dict.fromkeys(filenames))
+            if len(unique_names) == 1:
+                footer = f"\n\nNguồn: {unique_names[0]}"
+            else:
+                footer = "\n\nNguồn:\n" + "\n".join(f"• {n}" for n in unique_names)
+            return [clean_ans + footer]
+
         if tool_name == "knowledge.query":
             from app.knowledge.drive import (
                 answer_from_drive, drive_query_terms, drive_reference, resolve_drive_follow_up,
@@ -316,7 +406,7 @@ class ReadHandler:
             if not isinstance(tasks, list):
                 tasks = []
             self.conversation_history_store.set_last_read_data(
-                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "tasks", tasks, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "tasks", tasks, database=context.database, owner_key=context.owner_key)
             from app.api.v1.internal import format_task_list
             return [format_task_list(tasks)]
 
@@ -366,7 +456,7 @@ class ReadHandler:
 
             leads = leads_resp if isinstance(leads_resp, list) else leads_resp.get("leads", [])
             self.conversation_history_store.set_last_read_data(
-                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "crm", leads, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "crm", leads, database=context.database, owner_key=context.owner_key)
             return [self._format_crm_leads(leads, query)]
 
         if tool_name == "odoo.partners.search":
@@ -416,11 +506,11 @@ class ReadHandler:
                 except Exception as exc:
                     logger.warning("Drive RAG fallback after empty Odoo partner search failed: %s", type(exc).__name__)
             self.conversation_history_store.set_last_read_data(
-                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.partners", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.partners", items, database=context.database, owner_key=context.owner_key)
             self.conversation_history_store.set_last_read_data(
                 context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo_last_count",
                 {"category": "odoo.partners", "total_count": total_count, "query": query, "model": "res.partner", "entity_label": entity_label},
-                database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                database=context.database, owner_key=context.owner_key)
             if count_only:
                 return [count_message(res.get("total_count"), entity_label, query)]
             return ["Phạm vi: " + entity_label + ".\n" + self._format_odoo_partners(items, query, total_count=total_count, count_only=False)]
@@ -461,11 +551,11 @@ class ReadHandler:
                     offset += page_size
                 total_count = total_count if total_count is not None else len(items)
                 self.conversation_history_store.set_last_read_data(
-                    context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.products", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                    context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.products", items, database=context.database, owner_key=context.owner_key)
                 self.conversation_history_store.set_last_read_data(
                     context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo_last_count",
                     {"category": "odoo.products", "total_count": total_count, "query": query, "model": "product.product"},
-                    database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                    database=context.database, owner_key=context.owner_key)
                 return self._format_odoo_stock_list(items, query, total_count=total_count)
 
             res = await self.gateway_client.query_odoo(
@@ -504,11 +594,11 @@ class ReadHandler:
                 except Exception as exc:
                     logger.warning("Drive RAG fallback after empty Odoo product search failed: %s", type(exc).__name__)
             self.conversation_history_store.set_last_read_data(
-                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.products", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.products", items, database=context.database, owner_key=context.owner_key)
             self.conversation_history_store.set_last_read_data(
                 context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo_last_count",
                 {"category": "odoo.products", "total_count": total_count, "query": query, "model": "product.product"},
-                database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                database=context.database, owner_key=context.owner_key)
             return [self._format_odoo_products(items, query, total_count=total_count, count_only=count_only)]
 
         if tool_name == "odoo.sales.search":
@@ -536,11 +626,11 @@ class ReadHandler:
             items = res.get("items", [])
             total_count = res.get("total_count", len(items))
             self.conversation_history_store.set_last_read_data(
-                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.sales", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.sales", items, database=context.database, owner_key=context.owner_key)
             self.conversation_history_store.set_last_read_data(
                 context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo_last_count",
                 {"category": "odoo.sales", "total_count": total_count, "query": query, "model": "sale.order", "entity_label": entity_label},
-                database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                database=context.database, owner_key=context.owner_key)
             if count_only:
                 return [count_message(res.get("total_count"), entity_label, query)]
             return [document_rows(items, entity_label, res.get("total_count"))]
@@ -559,7 +649,7 @@ class ReadHandler:
             res = await self.gateway_client.query_odoo(
                 user_id=context.user_id,
                 model="purchase.order",
-                fields=["id", "name", "partner_id", "date_order", "amount_total", "state", "currency_id", "user_id"],
+                fields=["id", "name", "partner_id", "date_order", "amount_total", "state", "currency_id", "user_id", "company_id", "write_date"],
                 domain=domain,
                 limit=limit,
                 count_only=count_only,
@@ -570,11 +660,13 @@ class ReadHandler:
             items = res.get("items", [])
             total_count = res.get("total_count", len(items))
             self.conversation_history_store.set_last_read_data(
-                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.purchases", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.purchases", items, database=context.database, owner_key=context.owner_key)
             self.conversation_history_store.set_last_read_data(
                 context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo_last_count",
                 {"category": "odoo.purchases", "total_count": total_count, "query": query, "model": "purchase.order", "entity_label": entity_label},
-                database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                database=context.database, owner_key=context.owner_key)
+            from app.services.reference_resolver import remember_purchases
+            remember_purchases(self.conversation_history_store, context, chat_id, [] if count_only else items)
             if count_only:
                 return [count_message(res.get("total_count"), entity_label, query)]
             return [document_rows(items, entity_label, res.get("total_count"))]
@@ -602,11 +694,11 @@ class ReadHandler:
             items = res.get("items", [])
             total_count = res.get("total_count", len(items))
             self.conversation_history_store.set_last_read_data(
-                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.inventory", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.inventory", items, database=context.database, owner_key=context.owner_key)
             self.conversation_history_store.set_last_read_data(
                 context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo_last_count",
                 {"category": "odoo.inventory", "total_count": total_count, "query": query, "model": "stock.picking"},
-                database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                database=context.database, owner_key=context.owner_key)
             return [self._format_odoo_inventory(items, query, total_count=total_count, count_only=count_only)]
 
         if tool_name == "odoo.invoices.search":
@@ -632,11 +724,11 @@ class ReadHandler:
             items = res.get("items", [])
             total_count = res.get("total_count", len(items))
             self.conversation_history_store.set_last_read_data(
-                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.invoices", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.invoices", items, database=context.database, owner_key=context.owner_key)
             self.conversation_history_store.set_last_read_data(
                 context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo_last_count",
                 {"category": "odoo.invoices", "total_count": total_count, "query": query, "model": "account.move"},
-                database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                database=context.database, owner_key=context.owner_key)
             return [self._format_odoo_invoices(items, query, total_count=total_count, count_only=count_only)]
 
         if tool_name == "odoo.employees.search":
@@ -659,11 +751,11 @@ class ReadHandler:
             items = res.get("items", [])
             total_count = res.get("total_count", len(items))
             self.conversation_history_store.set_last_read_data(
-                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.employees", items, database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo.employees", items, database=context.database, owner_key=context.owner_key)
             self.conversation_history_store.set_last_read_data(
                 context.tenant, context.user_id, chat_id, context.telegram_binding_id, "odoo_last_count",
                 {"category": "odoo.employees", "total_count": total_count, "query": query, "model": "hr.employee"},
-                database=context.database, google_account_id=context.google_account_id, owner_key=context.owner_key)
+                database=context.database, owner_key=context.owner_key)
             return [self._format_odoo_employees(items, query, total_count=total_count, count_only=count_only)]
 
         return [f"⚠️ Chưa có handler triển khai cho công cụ đọc `{tool_name}`."]

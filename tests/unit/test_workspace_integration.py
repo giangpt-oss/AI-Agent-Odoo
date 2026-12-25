@@ -10,7 +10,7 @@ from app.services.natural_pipeline import natural_pipeline
 
 
 def context():
-    return GatewayUserContext(user_id=1, tenant="https://odoo.invalid", database="test", odoo_uid=7, telegram_user_id=7, chat_id=7, telegram_binding_id="binding", permissions={"workspace.drive.read", "workspace.drive.write"})
+    return GatewayUserContext(user_id=1, tenant="https://odoo.invalid", database="test", odoo_uid=7, telegram_user_id=7, chat_id=7, telegram_binding_id="binding", google_account_id=11, google_selection_version=3, google_account_email="a@example.org", permissions={"workspace.drive.read", "workspace.drive.write"})
 
 
 def test_workspace_help_has_no_command_templates():
@@ -124,10 +124,11 @@ async def test_write_needs_preview_then_confirmation_and_freezes_arguments(monke
     import app.services.unified_executor as executor_module
     service = ConfirmationService(tmp_path / "confirm.db")
     monkeypatch.setattr(executor_module, "confirmation_service", service)
-    prepare = AsyncMock(return_value={"status": "OK", "arguments": {"method": "files.create", "body": {"name": "Report"}, "_ticket": "test-signed-preview"}})
+    prepare = AsyncMock(return_value={"status": "OK", "executing_account": {"id": 11, "selection_version": 3, "email": "a@example.org"}, "arguments": {"method": "files.create", "body": {"name": "Report"}, "_ticket": "test-signed-preview"}})
     execute = AsyncMock(return_value={"status": "completed", "result": {"id": "new-file", "name": "Report"}})
     monkeypatch.setattr(gateway_client, "workspace_prepare", prepare, raising=False)
     monkeypatch.setattr(gateway_client, "execute_action", execute)
+    monkeypatch.setattr(gateway_client, "resolve_identity", AsyncMock(return_value=vars(context())))
     intent = IntentAnalysisResult(intent_type="prepare_write", tool_name="workspace.drive.write", parameters={"method": "files.create", "body": {"name": "Report"}})
     preview = await unified_executor.execute(intent, context(), 7, 7, {}, time.time() + 18, {})
     assert "Report" in " ".join(preview)
@@ -135,9 +136,9 @@ async def test_write_needs_preview_then_confirmation_and_freezes_arguments(monke
     pending = service.list_pending_confirmations(1, 7, "binding")
     assert len(pending) == 1
     cid = pending[0]["confirmation_id"]
-    confirmed = await unified_executor.execute(IntentAnalysisResult(intent_type="action_confirm", confirmation_id=cid), context(), 7, 7, {}, time.time() + 18, {})
+    confirmed = await unified_executor.execute(IntentAnalysisResult(intent_type="action_confirm", confirmation_id=cid), context(), 7, 7, {"_decision": ("confirm", cid)}, time.time() + 18, {})
     assert "new-file" in " ".join(confirmed)
     assert execute.await_count == 1
     assert execute.call_args.kwargs["arguments"]["_ticket"] == "test-signed-preview"
-    await unified_executor.execute(IntentAnalysisResult(intent_type="action_confirm", confirmation_id=cid), context(), 7, 7, {}, time.time() + 18, {})
+    await unified_executor.execute(IntentAnalysisResult(intent_type="action_confirm", confirmation_id=cid), context(), 7, 7, {"_decision": ("confirm", cid)}, time.time() + 18, {})
     assert execute.await_count == 1

@@ -31,6 +31,7 @@ MENU = (
 )
 FIELDS = tuple(item for _, group in MENU for item in group)
 BY_FIELD = {field: label for field, label in FIELDS}
+OPTIONAL_DEFAULTS_VERSION = 2  # Re-read computed Odoo defaults in existing drafts.
 
 
 def _display(draft, field):
@@ -108,7 +109,7 @@ def _save(context, draft, previous):
 def default_signature(draft):
     data = draft.get('quotation_data') or {}
     options = data.get('optional_fields') or {}
-    return [data.get('company_id'), data.get('partner_id'), options.get('user_id'),
+    return [OPTIONAL_DEFAULTS_VERSION, data.get('company_id'), data.get('partner_id'), options.get('user_id'),
             data.get('pricelist_id'), data.get('payment_term_id'), data.get('fiscal_position_id'),
             [[line.get('product_id'), line.get('quantity')]
              for line in data.get('lines') or []]]

@@ -88,8 +88,9 @@ class GatewayClient:
                 logger.warning("Gateway identity resolve returned %s: %s", resp.status_code, resp.text)
                 return None
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as e:
-            logger.error("Network error calling Gateway identity resolve: %s", e)
-            raise GatewayServiceError(f"Không thể kết nối đến Gateway: {e}") from e
+            err_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            logger.error("Network error calling Gateway identity resolve: %s", err_detail)
+            raise GatewayServiceError(f"Không thể kết nối đến Gateway: {err_detail}") from e
         except (GatewayServiceError, GatewayContractIncompatibleError):
             raise
         except Exception as e:
@@ -323,6 +324,8 @@ class GatewayClient:
         action: str,
         arguments: dict[str, Any],
         timeout: float = 12.0,
+        google_account_id: int | None = None,
+        google_selection_version: int | None = None,
     ) -> dict[str, Any]:
         """Thực thi action ngoại vi qua Gateway với đối soát binding_id và dynamic timeout."""
         url = f"{self.base_url}/internal/v1/users/{user_id}/actions"
@@ -334,6 +337,8 @@ class GatewayClient:
             "action": action,
             "arguments": arguments,
         }
+        if action.startswith(("gmail.", "calendar.", "workspace.")):
+            payload.update(google_account_id=google_account_id, google_selection_version=google_selection_version)
         try:
             async with self._client(timeout) as client:
                 resp = await client.post(url, json=payload, headers=self._headers())

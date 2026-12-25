@@ -1,5 +1,6 @@
 from enum import Enum
 import asyncio
+import re
 import logging
 from typing import Tuple
 
@@ -52,7 +53,7 @@ ERROR_MESSAGES: dict[ErrorCode, str] = {
         "Bạn có thể mô tả rõ kết quả muốn nhận và dữ liệu cần sử dụng."
     ),
     ErrorCode.TURN_TIMEOUT: (
-        "⏱️ Tổng thời gian xử lý yêu cầu vượt quá giới hạn an toàn (18 giây). "
+        "⏱️ Tổng thời gian xử lý yêu cầu vượt quá thời gian cho phép. "
         "Thông tin đã lưu được giữ nguyên. Nếu đã xác nhận thao tác ghi, hãy hỏi trạng thái để đối soát trước khi yêu cầu tạo lại."
     ),
 }
@@ -74,7 +75,8 @@ def classify_exception(exc: Exception) -> Tuple[ErrorCode, str]:
     if "model" in err_str and ("not found" in err_str or "invalid" in err_str):
         return ErrorCode.INVALID_MODEL, ERROR_MESSAGES[ErrorCode.INVALID_MODEL]
 
-    if "429" in err_str or "quota" in err_str or "rate limit" in err_str or "resourceexhausted" in err_str:
+    status = getattr(getattr(exc, "response", None), "status_code", None) or getattr(exc, "status_code", None)
+    if status == 429 or re.search(r"\b(?:429|quota|rate limit|resource_?exhausted)\b", err_str):
         if any(term in err_str for term in ('perday', 'per day', 'daily', 'requests_per_day')):
             return ErrorCode.RATE_LIMIT, 'Dịch vụ AI đã hết hạn mức trong ngày. Cần chờ hạn mức được làm mới hoặc bổ sung hạn mức cho khóa AI. Thông tin đã lưu vẫn được giữ; các bước báo giá và báo cáo rõ nghĩa vẫn có thể xử lý trực tiếp.'
         return ErrorCode.RATE_LIMIT, ERROR_MESSAGES[ErrorCode.RATE_LIMIT]

@@ -137,7 +137,7 @@ class IntentAnalysisResult(BaseModel):
                 if not dependencies <= graph.keys():
                     raise ValueError("Bước phụ thuộc không tồn tại.")
 
-                def validate_reference(source, path):
+                def validate_reference(source, path, *, dependencies=dependencies):
                     if source not in dependencies:
                         raise ValueError("Tham chiếu phải thuộc bước phụ thuộc trực tiếp.")
 

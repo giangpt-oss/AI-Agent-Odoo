@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.business import quote_collector, workflow  # noqa: E402
+from app.business import quote_collector, quote_optional, workflow  # noqa: E402
 from app.core.config import get_settings  # noqa: E402
 from app.domain.gateway_context import GatewayUserContext  # noqa: E402
 from app.domain.intent_schema import IntentType  # noqa: E402
@@ -25,36 +25,46 @@ from app.services.natural_pipeline import NaturalPipeline  # noqa: E402
 
 
 async def evaluate(directory, min_interval=13.0, local_only=False):
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     store = ConversationHistoryStore(str(Path(directory) / 'conversation.db'))
     confirmations = ConfirmationService(Path(directory) / 'confirmations.db')
     context = GatewayUserContext(user_id=1, tenant='https://odoo.invalid', database='fixture', odoo_uid=1,
         chat_id=7, telegram_user_id=7, telegram_binding_id='fixture-binding', permissions={'sales.create'})
-    jobs = {}
     calls = []
 
     async def gateway(ctx, method, path, data=None):
-        calls.append((method, path))
+        calls.append((method, path, dict(data or {})))
         if method == 'GET' and path == 'quotations/lookup':
-            item = {'id': 11, 'display_name': 'Công ty Demo'} if data['kind'] == 'partners' else {'id': 22, 'display_name': 'Bao tay Demo', 'list_price': 100000}
-            return {'items': [item]}
-        if method == 'POST' and path == 'quotations/prepare-jobs':
-            jobs['fixture'] = copy.deepcopy(data['payload'])
-            return {'status': 'queued', 'job_id': 'fixture'}
-        if method == 'GET' and path == 'quotations/prepare-jobs/fixture':
-            payload = jobs['fixture']
-            line = payload['lines'][0]
-            assert payload['partner_id'] == 11 and line['product_id'] == 22
-            assert line['quantity'] == 1 and line['price_unit'] == 200000 and line['price_confirmed'] is True
-            assert line['tax_ids'] == [] and line['customer_lead'] == 10
-            return {'status': 'completed', 'result': {'status': 'ready', 'payload': payload,
-                'preview': {'company_id': 1, 'customer': 'Công ty Demo', 'lines': [dict(line, product='Bao tay Demo')]}}}
+            kind = (data or {}).get('kind')
+            if kind == 'partners':
+                return {'items': [{'id': 11, 'display_name': 'Công ty Demo'}], 'exact_match_unique': True}
+            if kind == 'pricelists':
+                return {'items': [{'id': 33, 'display_name': 'Bảng giá Thương mại'}], 'exact_match_unique': True}
+            if kind == 'payment_terms':
+                return {'items': [{'id': 19, 'display_name': 'Thanh toán ngay'}], 'exact_match_unique': True}
+            if kind == 'products':
+                return {'items': [{'id': 22, 'display_name': 'Bao tay Demo', 'list_price': 100000}], 'exact_match_unique': True}
+            return {'items': []}
+        if method == 'GET' and path == 'quotations/salesperson':
+            uid = (data or {}).get('selected_user_id', ctx.odoo_uid)
+            return {'id': uid, 'name': 'Sale Demo', 'source': 'creator'}
+        if method == 'GET' and path == 'quotations/optional-defaults':
+            return {'company_id': 1, 'items': {}}
         raise AssertionError('Forbidden provider call: ' + method + ' ' + path)
 
     turns = [
-        'Tạo báo giá mới', 'Khách là Công ty Demo', 'Chọn khách hàng ID 11', 'Sản phẩm Bao tay Demo',
-        'Chọn sản phẩm ID 22', 'Số lượng là một', 'Không thêm dòng nào nữa', 'Đơn giá 200000 đồng',
-        'Không áp dụng thuế', 'Giao sau 10 ngày', 'Cho xem bản báo giá trước', 'Báo giá kiểm tra xong chưa?',
-        'Tôi xác nhận tạo báo giá theo bản vừa xem',
+        'Tạo báo giá mới',
+        'Khách là Công ty Demo',
+        'Bảng giá Thương mại',
+        'Hết hạn ngày 30/12/2026',
+        'Thanh toán ngay',
+        'Sản phẩm Bao tay Demo',
+        'Số lượng là một',
+        'Đơn giá 200000 đồng',
+        'Không áp dụng thuế',
+        'Giao sau 10 ngày',
+        'Bỏ qua',
     ]
     observations = []
     pipeline = NaturalPipeline()
@@ -82,29 +92,43 @@ async def evaluate(directory, min_interval=13.0, local_only=False):
             started = time.monotonic()
             last_request = started
             session = workflow.session(context)
-            intent = await pipeline.analyze_input(text, context, session)
-            if intent.intent_type == IntentType.ACTION_CONFIRM:
-                conf = confirmations.get_confirmation(intent.confirmation_id)
-                assert conf and conf['status'] == 'pending' and conf['draft_id'] == session['active_draft']['draft_id']
-                messages = ['Xác nhận được gắn đúng bản xem trước; kiểm tra dừng trước ghi Odoo.']
-            elif intent.intent_type == IntentType.READ and intent.tool_name == 'sales.quotation.collect':
-                messages = await quote_collector.collect(intent.parameters, context)
-            elif intent.tool_name == 'sales.quotation.preview' and intent.intent_type == IntentType.PREPARE_WRITE:
-                messages = await workflow.prepare(context)
-            elif intent.intent_type == IntentType.READ and intent.tool_name and intent.tool_name.startswith('sales.quotation.'):
-                messages = await workflow.read(intent.tool_name, intent.parameters, context)
+            optional_messages = await quote_optional.handle(text, context, session)
+            if optional_messages is not None:
+                intent = None
+                messages = optional_messages
             else:
-                raise AssertionError(f'Turn {index} did not enter the durable quote flow: {intent.model_dump()}')
+                intent = await pipeline.analyze_input(text, context, session)
+                if intent.intent_type == IntentType.READ and intent.tool_name == 'sales.quotation.collect':
+                    messages = await quote_collector.collect(intent.parameters, context)
+                elif intent.tool_name == 'sales.quotation.preview' and intent.intent_type == IntentType.PREPARE_WRITE:
+                    messages = await workflow.prepare(context)
+                elif intent.intent_type == IntentType.READ and intent.tool_name and intent.tool_name.startswith('sales.quotation.'):
+                    messages = await workflow.read(intent.tool_name, intent.parameters, context)
+                else:
+                    raise AssertionError(f'Turn {index} did not enter the durable quote flow: {intent.model_dump()}')
             store.append_turn(context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, 'user', text, database=context.database)
-            store.append_turn(context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, 'assistant', '\n'.join(messages), database=context.database)
-            observation = {'turn': index, 'text': text, 'tool': intent.tool_name, 'parameters': intent.parameters,
-                           'elapsed_seconds': round(time.monotonic() - started, 2), 'reply': messages}
+            store.append_turn(context.tenant, context.user_id, context.chat_id, context.telegram_binding_id, 'assistant', '\n'.join(str(m) for m in messages), database=context.database)
+            observation = {'turn': index, 'text': text,
+                           'tool': 'sales.quotation.optional' if intent is None else intent.tool_name,
+                           'parameters': {} if intent is None else intent.parameters,
+                           'elapsed_seconds': round(time.monotonic() - started, 2), 'reply': [str(m) for m in messages]}
             observations.append(observation)
             print(json.dumps(observation, ensure_ascii=False), flush=True)
         draft = workflow.session(context)['active_draft']
-        assert draft['quotation_data']['lines'][0]['customer_lead'] == 10
-        assert len(confirmations.list_pending_confirmations(user_id=1, chat_id=7, telegram_binding_id='fixture-binding')) == 1
-        assert not any('/actions' in path for _, path in calls)
+        line = draft['quotation_data']['lines'][0]
+        assert draft['quotation_data']['partner_id'] == 11
+        assert draft['quotation_data']['pricelist_id'] == 33
+        assert draft['quotation_data']['payment_term_id'] == 19
+        assert draft['quotation_data']['validity_date'] == '2026-12-30'
+        assert line['product_id'] == 22 and line['quantity'] == 1
+        assert line['price_unit'] == 200000 and line['price_confirmed'] is True
+        assert line['tax_ids'] == [] and line['customer_lead'] == 10
+        pending = confirmations.list_pending_confirmations(user_id=1, chat_id=7, telegram_binding_id='fixture-binding')
+        assert len(pending) == 1
+        assert pending[0]['draft_id'] == draft['draft_id']
+        assert pending[0]['draft_version'] == draft['version']
+        assert not any('prepare-jobs' in path for _, path, _ in calls)
+        assert not any('/actions' in path for _, path, _ in calls)
     return {'model': get_settings().INTENT_LLM_MODEL or get_settings().DEFAULT_LLM_MODEL,
             'passed': True, 'model_calls': model_calls, 'turns': observations, 'odoo_calls': 0, 'telegram_messages': 0, 'writes_to_odoo': 0}
 

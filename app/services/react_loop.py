@@ -30,6 +30,7 @@ _SKIP_REACT_TOOLS = frozenset({
     "connections.status",
     "briefing.today",
     "knowledge.query",
+    "telegram.file.read",
     "knowledge.documents.list",
     "knowledge.documents.status",
     "workspace.catalog",
@@ -384,13 +385,17 @@ class ReactAgentLoop:
         from app.services.intent_prompt import tool_catalog
         from app.services.workspace_tool_plan import select_tools
 
-        all_tools = registry.list_tools(list(context.permissions))
+        from app.services.action_policy import read_only_turn, safe_for_model
+
+        read_only = read_only_turn(session_context or {})
+        all_tools = [tool for tool in registry.list_tools(list(context.permissions))
+                     if safe_for_model(tool, read_only)]
         selected = select_tools(
             user_text,
             all_tools,
             expanded=True,
             domains=domains or [],
-            read_only=False,
+            read_only=read_only,
         )
         selected_names = {t.name for t in selected}
         for tool in all_tools:
@@ -405,6 +410,8 @@ class ReactAgentLoop:
                 selected_names.add(tool.name)
         tools_text = tool_catalog(selected)
 
+        from app.services.context_scope import filter_session
+        session_context = filter_session(session_context, context)
         # Perception context
         ctx_parts = []
         history = (session_context or {}).get("history") or []
@@ -413,7 +420,14 @@ class ReactAgentLoop:
             ctx_parts.append("<conversation_history>\n" + "\n".join(lines) + "\n</conversation_history>")
         if (session_context or {}).get("active_draft"):
             ctx_parts.append("<active_draft>\n" + json.dumps(session_context["active_draft"], ensure_ascii=False)[:1500] + "\n</active_draft>")
-        last_read = (session_context or {}).get("last_read") or (session_context or {}).get("last_read_data")
+        raw_last_read = (session_context or {}).get("last_read") or (session_context or {}).get("last_read_data")
+        if isinstance(raw_last_read, dict):
+            last_read = {
+                k: v for k, v in raw_last_read.items()
+                if k != "telegram_uploaded_file" or bool((session_context or {}).get("_use_uploaded_file"))
+            }
+        else:
+            last_read = raw_last_read
         if last_read:
             ctx_parts.append("<recent_read_records>\n" + json.dumps(last_read, ensure_ascii=False)[:2000] + "\n</recent_read_records>")
         context_block = "\n".join(ctx_parts)
@@ -538,7 +552,7 @@ class ReactAgentLoop:
             if decision.decision == "prepare_write":
                 w_tool = (decision.write_tool_name or "").strip()
                 tool_def = registry.get_tool(w_tool) if w_tool else None
-                if not tool_def:
+                if not safe_for_model(tool_def, read_only):
                     _record_observation(w_tool or "unknown", decision.write_parameters, [f"Lỗi schema: Công cụ `{w_tool}` không tồn tại."])
                     continue
                 schema_err = _validate_tool_parameters(tool_def, decision.write_parameters or {})
@@ -586,7 +600,7 @@ class ReactAgentLoop:
                     continue
 
                 tool_def = registry.get_tool(t_name)
-                if not tool_def:
+                if not safe_for_model(tool_def, read_only):
                     _record_observation(t_name, tc.parameters, [f"Lỗi schema: Công cụ `{t_name}` không tồn tại."])
                     if consecutive_failures >= 3:
                         return _loop_breaker_message()

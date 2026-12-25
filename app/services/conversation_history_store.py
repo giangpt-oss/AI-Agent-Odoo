@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from app.services.context_scope import current_actor, filter_session, local_draft, stamp, _LOCAL
+
 logger = logging.getLogger(__name__)
 DEFAULT_SESSION_TZ = "Asia/Ho_Chi_Minh"
 DAILY_RESET_SECONDS = 86400
@@ -163,7 +165,12 @@ class ConversationHistoryStore:
         bind = (binding_id or "default").strip()
         return f"{t}:{db_name}:{user_id}:{chat_id}:{bind}"
 
-    def get_session(
+    def get_session(self, tenant, user_id, chat_id, binding_id, database=None):
+        session = self._load_session(tenant, user_id, chat_id, binding_id, database)
+        actor = current_actor.get()
+        return filter_session(session, actor) if actor else session
+
+    def _load_session(
         self,
         tenant: Optional[str],
         user_id: int,
@@ -294,7 +301,7 @@ class ConversationHistoryStore:
         key = self._build_key(tenant, user_id, chat_id, database, binding_id)
         curr_session = self.get_session(tenant, user_id, chat_id, binding_id, database)
         history = curr_session["history"]
-        history.append({"role": role, "content": content, "timestamp": time.time()})
+        history.append(stamp({"role": role, "content": content, "timestamp": time.time()}))
 
         # Cắt gọt nếu vượt quá max_turns
         if len(history) > self.max_turns:
@@ -362,6 +369,11 @@ class ConversationHistoryStore:
             if owner_key:
                 rec.setdefault("_owner_key", owner_key)
             stamped_records = rec
+        local = category.startswith(_LOCAL)
+        if isinstance(stamped_records, list):
+            stamped_records = [stamp(row, local) for row in stamped_records]
+        else:
+            stamped_records = stamp(stamped_records, local)
         last_read[category] = stamped_records
 
         with self._get_connection() as conn:
@@ -447,17 +459,25 @@ class ConversationHistoryStore:
                     self.last_draft_error = "VERSION_CONFLICT"
                     return None
 
-            draft_copy = dict(draft_data)
+            draft_copy = stamp(dict(draft_data), local_draft(draft_data))
+            same_type = bool(
+                existing_draft
+                and existing_draft.get("draft_type") == draft_data.get("draft_type")
+                and (
+                    draft_data.get("draft_type") != "business"
+                    or existing_draft.get("business_action") == draft_data.get("business_action")
+                )
+            )
             # Draft ID do application bảo vệ
             if "draft_id" in draft_data or expected_draft_id is not None:
                 if not draft_copy.get("draft_id"):
                     draft_copy["draft_id"] = (
-                        existing_draft.get("draft_id") if existing_draft else f"draft_{secrets.token_hex(6)}"
+                        existing_draft.get("draft_id") if (existing_draft and same_type) else f"draft_{secrets.token_hex(6)}"
                     )
 
-            # Version: application TỰ TÍNH từ version đang lưu (+1), không lấy giá trị tùy ý từ caller hoặc LLM
+            # Version: application TỰ TÍNH từ version đang lưu (+1) khi cùng loại bản nháp
             if "version" in draft_data or expected_version is not None:
-                if existing_draft is not None:
+                if existing_draft is not None and same_type:
                     draft_copy["version"] = existing_draft.get("version", 0) + 1
                 else:
                     draft_copy["version"] = draft_data.get("version", 1)
@@ -542,7 +562,7 @@ class ConversationHistoryStore:
                     pending_clarification_json = excluded.pending_clarification_json,
                     updated_at = excluded.updated_at
                 """,
-                (key, tenant, database or "default", user_id, chat_id, binding_id or "default", json.dumps(clarification_data, ensure_ascii=False), now),
+                (key, tenant, database or "default", user_id, chat_id, binding_id or "default", json.dumps(stamp(clarification_data), ensure_ascii=False), now),
             )
             conn.commit()
 

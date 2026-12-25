@@ -27,16 +27,7 @@ class ConfirmationHandler:
         binding_id = context.telegram_binding_id or "default"
 
         if not conf_id:
-            pending_list = self.confirmation_service.list_pending_confirmations(
-                user_id=context.user_id, chat_id=chat_id, telegram_binding_id=binding_id
-            )
-            if len(pending_list) == 1:
-                conf_id = pending_list[0]["confirmation_id"]
-            elif len(pending_list) > 1:
-                options = "\n".join(f"• {c['confirmation_id']}: {c['preview_text'][:200]}" for c in pending_list)
-                return [f"⚠️ Bạn đang có nhiều thao tác chờ xác nhận. Vui lòng chọn mã cụ thể:\n{options}"]
-            else:
-                return ["⚠️ Không tìm thấy thao tác nào đang chờ xác nhận."]
+            return ["Hãy chọn đúng nút trên bản xem trước cần xử lý."]
 
         # 1. Claim nguyên tử và lấy dữ liệu đóng băng
         ok, claim_msg, conf_data = self.confirmation_service.claim_and_validate(
@@ -183,11 +174,98 @@ class ConfirmationHandler:
             if not context.owner_key or conf_data.get("owner_key") != context.owner_key:
                 self.confirmation_service.mark_failed(conf_id, "Chủ sở hữu nháp không hợp lệ.", execution_token=exec_token)
                 return ["Chủ sở hữu báo giá không khớp."]
+            # Confirm-time fail-closed pricing & drift check bound to the quotation draft.
+            if conf_data.get("draft_id"):
+                _q_sess = self.conversation_history_store.get_session(
+                    tenant=context.tenant,
+                    user_id=context.user_id,
+                    chat_id=chat_id,
+                    binding_id=binding_id,
+                    database=context.database,
+                )
+                _q_draft = (_q_sess or {}).get("active_draft") or {}
+                from app.business.workflow import pending_question_prompt
+                _pending_q = pending_question_prompt(_q_draft) if _q_draft.get("draft_id") == conf_data.get("draft_id") else None
+                if _pending_q:
+                    self.confirmation_service.mark_failed(
+                        conf_id,
+                        f"Báo giá còn câu hỏi chưa được trả lời: {_pending_q}",
+                        execution_token=exec_token,
+                    )
+                    return [f"⚠️ {_pending_q} Tôi chưa tạo báo giá."]
+                _expected_digest = (_q_draft.get("quotation_hints") or {}).get("preview_digest")
+                if _q_draft.get("draft_id") == conf_data.get("draft_id") and (_expected_digest or (arguments.get("lines") or [])):
+                    from app.business.client import request as biz_request
+                    from app.business.quote_collector import save as save_quote_draft
+                    from app.business.workflow import quote_confirmation, validate_preview_result
+                    from app.services.confirmation_service import ConfirmationPreview
+                    import copy as _copy
+
+                    try:
+                        _recheck = await biz_request(context, "POST", "quotations/preview", {"payload": arguments})
+                    except Exception:
+                        _recheck = None
+                    _ok_recheck, _recheck_err = validate_preview_result(_recheck, arguments)
+                    if not _ok_recheck:
+                        self.confirmation_service.mark_failed(
+                            conf_id,
+                            _recheck_err or "Không xác minh được giá từ Odoo tại thời điểm xác nhận.",
+                            execution_token=exec_token,
+                        )
+                        return [f"⚠️ {_recheck_err} Tôi chưa tạo báo giá."]
+                    _new_digest = _recheck["preview_digest"]
+                    if not _expected_digest or _new_digest != _expected_digest:
+                        self.confirmation_service.mark_failed(
+                            conf_id,
+                            "Giá hoặc tổng tiền trên Odoo đã thay đổi so với bản xem trước.",
+                            execution_token=exec_token,
+                        )
+                        _updated = _copy.deepcopy(_q_draft)
+                        _uhints = _updated.setdefault("quotation_hints", {})
+                        _uhints["preview_pricing"] = _recheck
+                        _uhints["preview_digest"] = _new_digest
+                        _saved = save_quote_draft(context, _updated, _q_draft)
+                        if not _saved:
+                            return ["⚠️ Giá trên Odoo vừa thay đổi và bản nháp cũng vừa được cập nhật. Vui lòng xem lại báo giá trước khi xác nhận."]
+                        _, _new_preview = quote_confirmation(context, _saved)
+                        if isinstance(_new_preview, ConfirmationPreview):
+                            return [ConfirmationPreview(
+                                "⚠️ Giá trên Odoo vừa thay đổi so với bản xem trước trước đó. Vui lòng kiểm tra và xác nhận bản mới.\n" + str(_new_preview),
+                                _new_preview.confirmation_id,
+                                _new_preview.button_labels,
+                            )]
+                        return ["⚠️ Giá trên Odoo vừa thay đổi so với bản xem trước. Vui lòng xem lại và xác nhận bản mới.\n" + str(_new_preview)]
 
         # 3. Xử lý Gateway Action qua Cổng Gateway với dispatch bền vững
         if not op_id:
             self.confirmation_service.mark_unknown(conf_id, "Bản ghi thiếu operation_id, chuyển sang đối soát thủ công.", execution_token=exec_token)
             return ["⚠️ Thao tác thiếu mã đối soát (operation_id) hợp lệ, chuyển sang đối soát thủ công."]
+
+        pin = {}
+        if norm_action.startswith(("gmail.", "calendar.", "workspace.")):
+            from app.domain.gateway_context import build_gateway_user_context
+            pin = (conf_data.get("target_snapshot") or {}).get("_google_pin")
+            required = "calendar.write" if norm_action.startswith("calendar.") else norm_action
+            try:
+                raw = await self.gateway_client.resolve_identity(telegram_user_id, chat_id)
+                current = build_gateway_user_context(raw) if raw else None
+            except Exception:
+                current = None
+            if (not current or current.user_id != context.user_id or current.telegram_binding_id != binding_id
+                    or not current.owner_key or current.owner_key != conf_data.get("owner_key")
+                    or not current.google_account_id or not current.google_selection_version
+                    or pin != {"google_account_id": current.google_account_id,
+                               "google_selection_version": current.google_selection_version}):
+                message = "Không xác minh được tài khoản hoặc quyền Google. Hãy xem lại trên tài khoản hiện hành."
+                self.confirmation_service.mark_failed(conf_id, message, execution_token=exec_token)
+                return [message]
+            if not current.has_permission(required):
+                message = (
+                    "Tài khoản Google đã mất quyền hoặc cần xác thực lại. "
+                    "Thao tác đã bị chặn; vui lòng mở Portal để kết nối lại tài khoản Google rồi thử lại."
+                )
+                self.confirmation_service.mark_failed(conf_id, message, execution_token=exec_token)
+                return [message]
 
         # Ghi nhận dispatch_started_at trước khi gọi mạng; chỉ dispatch nếu token và lease còn hiệu lực
         if not self.confirmation_service.mark_dispatched(conf_id, execution_token=exec_token):
@@ -196,6 +274,11 @@ class ConfirmationHandler:
         from app.business.operations import CHATTER_ACTIONS, PURCHASE_FLOW_ACTIONS, QUOTE_FLOW_ACTIONS, STOCK_FLOW_ACTIONS
         call_timeout = max(1.0, min(50.0 if norm_action in QUOTE_FLOW_ACTIONS | CHATTER_ACTIONS | PURCHASE_FLOW_ACTIONS | STOCK_FLOW_ACTIONS else 14.0, remaining_time - 1.0))
 
+        exec_arguments = arguments
+        if norm_action == "sales.quotation.create":
+            _snap_preview = (conf_data.get("target_snapshot") or {}).get("_confirmed_preview") if isinstance(conf_data.get("target_snapshot"), dict) else None
+            if isinstance(_snap_preview, dict):
+                exec_arguments = {**arguments, "_confirmed_preview": _snap_preview}
         try:
             gw_res = await self.gateway_client.execute_action(
                 user_id=context.user_id,
@@ -204,8 +287,9 @@ class ConfirmationHandler:
                 chat_id=chat_id,
                 telegram_binding_id=binding_id,
                 action=action,
-                arguments=arguments,
+                arguments=exec_arguments,
                 timeout=call_timeout,
+                **pin,
             )
 
             status = gw_res.get("status")
@@ -337,16 +421,7 @@ class ConfirmationHandler:
         binding_id = context.telegram_binding_id or "default"
 
         if not conf_id:
-            pending_list = self.confirmation_service.list_pending_confirmations(
-                user_id=context.user_id, chat_id=chat_id, telegram_binding_id=binding_id
-            )
-            if len(pending_list) == 1:
-                conf_id = pending_list[0]["confirmation_id"]
-            elif len(pending_list) > 1:
-                options = "\n".join(f"• {c['confirmation_id']}: {c['preview_text'][:200]}" for c in pending_list)
-                return [f"⚠️ Bạn đang có nhiều thao tác chờ. Vui lòng chọn mã để hủy:\n{options}"]
-            else:
-                return ["⚠️ Không tìm thấy thao tác nào đang chờ xác nhận để hủy."]
+            return ["Hãy chọn đúng nút trên bản xem trước cần xử lý."]
 
         success, msg = self.confirmation_service.cancel_confirmation(
             confirmation_id=conf_id,
@@ -414,7 +489,23 @@ class ConfirmationHandler:
                 return [f"✅ Thao tác `{target_id}` đã được thực thi thành công."]
             if c_status == "cancelled":
                 return [f"ℹ️ Thao tác `{target_id}` đã được hủy bỏ an toàn."]
+            if c_status == "pending":
+                exp_raw = conf.get("expires_at")
+                if exp_raw:
+                    try:
+                        exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                        if not exp_dt.tzinfo:
+                            exp_dt = exp_dt.replace(tzinfo=UTC)
+                        if datetime.now(UTC) > exp_dt:
+                            return [f"⌛ Thao tác `{target_id}` đã hết hạn xác nhận (quá 5 phút). Vui lòng tạo yêu cầu mới."]
+                    except Exception:
+                        pass
+                return [f"⏳ Thao tác `{target_id}` đang chờ bạn xác nhận qua nút trên bản xem trước."]
+            if c_status == "expired":
+                return [f"⌛ Thao tác `{target_id}` đã hết hạn xác nhận. Vui lòng tạo yêu cầu mới."]
             if c_status == "failed":
+                if str(conf.get("action", "")).startswith(("gmail.", "calendar.", "workspace.")):
+                    return ["Thao tác Google đã thất bại. Vui lòng kiểm tra tài khoản và tạo bản xem trước mới."]
                 if conf.get('action') == 'sales.quotation.create':
                     from app.business.quote_status import quotation_failure_message
                     return [quotation_failure_message(conf.get('error_message'), json.loads(conf.get('result_json') or '{}'))]

@@ -13,6 +13,7 @@ from app.providers.gemini_retry import GeminiRequestError, call_gemini
 
 DEFAULT_MODELS = {
     "gemini": "gemini-3.5-flash-lite",
+    "a6api": "gpt-6.2-sol",
     "groq": "openai/gpt-oss-120b",
     "openai": "gpt-4o-mini",
     "sambanova": "samba-1.5",
@@ -42,6 +43,11 @@ def _model_provider(model, preferred):
 
 
 def _model_name(settings, provider, *, explicit_client=False):
+    if provider == "a6api":
+        a6_model = getattr(settings, "A6API_MODEL", None)
+        if isinstance(a6_model, str) and a6_model.strip():
+            return a6_model.strip()
+        return DEFAULT_MODELS["a6api"]
     preferred = getattr(settings, "DEFAULT_LLM_PROVIDER", "gemini")
     for setting in ("INTENT_LLM_MODEL", "DEFAULT_LLM_MODEL"):
         model = getattr(settings, setting, None)
@@ -54,7 +60,9 @@ async def _chat_completion(settings, provider, key, model, system_instruction, p
     from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, OpenAIError
 
     base_url = "https://api.openai.com/v1"
-    if provider == "groq":
+    if provider == "a6api":
+        base_url = getattr(settings, "A6API_BASE_URL", None) or "https://api.a6api.com/v1"
+    elif provider == "groq":
         base_url = getattr(settings, "GROQ_BASE_URL", None) or "https://api.groq.com/openai/v1"
     elif provider == "sambanova":
         base_url = getattr(settings, "SAMBANOVA_BASE_URL", None) or "https://api.sambanova.ai/v1"

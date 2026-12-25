@@ -1,9 +1,13 @@
 import asyncio
+import base64
 import hashlib
 import json
 import logging
+import re
 import secrets
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, List, Optional
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -13,6 +17,7 @@ from app.domain.gateway_context import GatewayUserContext, build_gateway_user_co
 from app.providers.tasks.local import LocalTaskProvider
 from app.services.confirmation_service import ConfirmationPreview, InlineButtonsMessage, OptionButtonsMessage
 from app.services.conversation_history_store import conversation_history_store
+from app.services.context_scope import current_actor, scope, stamp
 from app.services.llm_client import last_llm_metrics
 from app.services.turn_metrics import turn_metrics_store
 from app.services.gateway_client import (
@@ -30,7 +35,27 @@ router = APIRouter(prefix="/internal/v1", tags=["Internal Integration"])
 local_task_provider = LocalTaskProvider()
 
 
+class UploadedFilePayload(BaseModel):
+    filename: str
+    mime_type: Optional[str] = None
+    content_base64: str
+
+
+class VerifiedEvent(BaseModel):
+    command: str
+    target: str
+    actor_id: int
+    chat_id: int
+    message_id: int
+    event_id: str = Field(min_length=1)
+    binding_id: str = Field(min_length=1)
+    source_request_id: str = Field(min_length=1)
+    expires_at: float = Field(allow_inf_nan=False)
+
+
 class TelegramTurnRequest(BaseModel):
+    verified_event: Optional[VerifiedEvent] = None
+    reply_to_result_key: Optional[str] = None
     request_id: str
     gateway_user_id: int
     telegram_user_id: int
@@ -39,6 +64,48 @@ class TelegramTurnRequest(BaseModel):
     telegram_binding_id: Optional[str] = None
     received_at: Optional[str] = None
     reply_to_text: Optional[str] = None
+    reply_to_message_id: Optional[int] = None
+    uploaded_files: List[UploadedFilePayload] = Field(default_factory=list)
+
+
+_MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024
+
+
+def _parse_uploaded_telegram_files(files: List[UploadedFilePayload]) -> list[dict[str, str]]:
+    from app.services.document_parser import document_parser
+
+    parsed_docs: list[dict[str, str]] = []
+    with tempfile.TemporaryDirectory(prefix="tg_upload_") as tmp_dir:
+        for idx, item in enumerate(files[:3]):
+            safe_name = Path(item.filename or f"file_{idx}").name or f"file_{idx}"
+            try:
+                raw = base64.b64decode(item.content_base64, validate=True)
+            except Exception:
+                parsed_docs.append({
+                    "filename": safe_name,
+                    "file_type": "unknown",
+                    "summary": f"Không giải mã được dữ liệu tệp {safe_name}.",
+                    "text_content": "(Lỗi trích xuất: dữ liệu tệp không hợp lệ)",
+                })
+                continue
+            if not raw or len(raw) > _MAX_UPLOAD_FILE_BYTES:
+                parsed_docs.append({
+                    "filename": safe_name,
+                    "file_type": "unknown",
+                    "summary": f"Tệp {safe_name} vượt quá 10 MB hoặc rỗng.",
+                    "text_content": "(Lỗi trích xuất: kích thước tệp vượt giới hạn)",
+                })
+                continue
+            target_path = Path(tmp_dir) / safe_name
+            target_path.write_bytes(raw)
+            res = document_parser.parse_file(str(target_path), safe_name)
+            parsed_docs.append({
+                "filename": safe_name,
+                "file_type": str(res.get("file_type") or "unknown"),
+                "summary": str(res.get("summary") or ""),
+                "text_content": str(res.get("text_content") or "")[:12000],
+            })
+    return parsed_docs
 
 
 class AttachmentDescriptor(BaseModel):
@@ -340,13 +407,28 @@ async def handle_telegram_turn(
     cache_scope = None
     knowledge_turn = False
     quotation_turn = False
+    quotation_readonly_turn = False
     turn_budget = 30.0
     turn_deadline = turn_start_time + 30.0
 
     async def _run_entire_turn() -> list[str]:
-        nonlocal cache_scope, knowledge_turn, quotation_turn
+        nonlocal cache_scope, knowledge_turn, quotation_turn, quotation_readonly_turn
         nonlocal turn_budget, turn_deadline
-        payload_hash = hashlib.sha256(req.text.encode("utf-8")).hexdigest()
+        if req.uploaded_files:
+            file_hashes = [
+                f"{f.filename}:{hashlib.sha256(f.content_base64.encode('ascii', 'ignore')).hexdigest()}"
+                for f in req.uploaded_files
+            ]
+            payload_hash = hashlib.sha256(
+                json.dumps({"text": req.text, "files": file_hashes}, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+        else:
+            payload_hash = hashlib.sha256(req.text.encode("utf-8")).hexdigest()
+        if req.verified_event or req.reply_to_message_id or req.reply_to_result_key:
+            payload_hash = hashlib.sha256(json.dumps([
+                payload_hash, req.verified_event.model_dump() if req.verified_event else None,
+                req.reply_to_message_id, req.reply_to_result_key, req.reply_to_text,
+            ], sort_keys=True).encode()).hexdigest()
 
         # 1. Luôn xác thực danh tính từ Gateway TRƯỚC KHI đọc cache hoặc nhận claim turn (giới hạn 5s)
         try:
@@ -394,7 +476,8 @@ async def handle_telegram_turn(
             user_info["telegram_binding_id"] = req.telegram_binding_id
 
         context = build_gateway_user_context(user_info)
-        cache_scope = json.dumps([context.tenant, context.database])
+        current_actor.set(context)
+        cache_scope = json.dumps(scope(context))
         verified_binding_id = context.telegram_binding_id
 
         if context.user_id != req.gateway_user_id:
@@ -464,10 +547,14 @@ async def handle_telegram_turn(
                 return cached_msgs
 
         # Only authenticated quotation workflows receive the longer RPC budget.
+        turn_settings = (
+            getattr(getattr(getattr(request, "app", None), "state", None), "settings", None)
+            or get_settings()
+        )
         session_ctx = conversation_history_store.get_session(
             tenant=context.tenant, user_id=context.user_id, chat_id=req.chat_id,
             binding_id=context.telegram_binding_id, database=context.database)
-        if get_settings().ENABLE_BUSINESS_ACTIONS:
+        if turn_settings.ENABLE_BUSINESS_ACTIONS:
             from app.business.operations import PURCHASE_FLOW_ACTIONS
             from app.services.workspace_tool_plan import detect_domains
             if ((session_ctx.get('active_draft') or {}).get('business_action') in PURCHASE_FLOW_ACTIONS
@@ -475,7 +562,7 @@ async def handle_telegram_turn(
                 turn_budget = 60.0
                 turn_deadline = turn_start_time + turn_budget
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
-        if getattr(get_settings(), 'ENABLE_QUOTATION_APPROVAL_FLOW', False) or getattr(get_settings(), 'ENABLE_QUOTATIONS', False):
+        if getattr(turn_settings, 'ENABLE_QUOTATION_APPROVAL_FLOW', False) or getattr(turn_settings, 'ENABLE_QUOTATIONS', False):
             from app.business.operations import CHATTER_ACTIONS, QUOTE_FLOW_ACTIONS, interpret_quotation_flow, looks_like_quote_chatter
             active = session_ctx.get('active_draft') or {}
             if (interpret_quotation_flow(req.text) or looks_like_quote_chatter(req.text, active)
@@ -484,10 +571,18 @@ async def handle_telegram_turn(
                 turn_budget = 60.0
                 turn_deadline = turn_start_time + turn_budget
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
-        if (req.text.startswith(('/quote_edit ', '/quote_approve ', '/quote_grant ', '/quote_feedback '))
-                or (session_ctx.get('pending_clarification') or {}).get('kind') in
-                ('saved_quote_edit', 'quote_approval_feedback')):
+        is_quote_interaction = (
+            req.text.startswith(('/quote_edit ', '/quote_approve ', '/quote_grant ', '/quote_feedback ', '/quote_reject ', '/quote_accept_diff ', '/quote_recheck '))
+            or (session_ctx.get('pending_clarification') or {}).get('kind') in
+            ('saved_quote_edit', 'saved_quote_select', 'quote_role_select',
+             'quote_feedback_select', 'quote_approval_feedback')
+        )
+        if is_quote_interaction:
             quotation_turn = True
+        if (is_quote_interaction
+                or (turn_settings.ENABLE_QUOTATIONS
+                    and re.search(r'\b(?:chỉnh|đổi|sửa|góp ý|giảm|tăng)\b',
+                                  req.text, re.I))):
             turn_budget = 110.0
             turn_deadline = turn_start_time + turn_budget
             turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
@@ -544,15 +639,52 @@ async def handle_telegram_turn(
                 session_ctx["last_read"].pop("knowledge.query")
                 session_ctx["history"] = []
             session_ctx['_turn_deadline'] = turn_deadline
+            from app.services.action_policy import bind_decision, matches_delivery
+
+            context.request_id = req.request_id
+            context.user_text = clean_text
+            if req.reply_to_message_id and req.reply_to_result_key:
+                session_ctx["reply_to_result_key"] = req.reply_to_result_key
+            if (not bind_decision(req, context, session_ctx, turn_settings.ENABLE_TWO_STAGE_ROUTER)
+                    or not matches_delivery(req.verified_event, turn_ledger, context, cache_scope)):
+                return ["Nút không còn hợp lệ. Hãy mở lại yêu cầu và bấm đúng nút trong Telegram."]
             session_ctx['_user_text'] = clean_text
-            if getattr(get_settings(), 'ENABLE_REACT_LOOP', False) and turn_budget < 45.0:
+            session_ctx['_request_id'] = req.request_id
+            if getattr(turn_settings, 'ENABLE_REACT_LOOP', False) and turn_budget < 45.0:
                 turn_budget = 45.0
                 turn_deadline = turn_start_time + turn_budget
                 session_ctx['_turn_deadline'] = turn_deadline
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
-            if req.reply_to_text and req.reply_to_text.strip():
+            if req.reply_to_message_id is not None:
+                session_ctx['reply_to_message_id'] = req.reply_to_message_id
+            if context.google_selection_version is None and req.reply_to_text and req.reply_to_text.strip():
                 session_ctx["reply_to_text"] = req.reply_to_text.strip()[:600]
-            if get_settings().ENABLE_QUOTATIONS:
+            if req.uploaded_files:
+                parsed_docs = await asyncio.to_thread(_parse_uploaded_telegram_files, req.uploaded_files)
+                conversation_history_store.set_last_read_data(
+                    context.tenant,
+                    context.user_id,
+                    req.chat_id,
+                    context.telegram_binding_id,
+                    "telegram_uploaded_file",
+                    parsed_docs,
+                    database=context.database,
+                    google_account_id=context.google_account_id,
+                    owner_key=context.owner_key,
+                )
+                session_ctx.setdefault("last_read", {})["telegram_uploaded_file"] = [stamp(doc) for doc in parsed_docs]
+                session_ctx["_has_uploaded_files"] = True
+                if turn_budget < 60.0:
+                    turn_budget = 60.0
+                    turn_deadline = turn_start_time + turn_budget
+                    session_ctx['_turn_deadline'] = turn_deadline
+                    turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
+            from app.services.request_constraints import constrained_intent
+            restricted = constrained_intent(clean_text, session_ctx)
+            if restricted and restricted.intent_type.value == 'read':
+                session_ctx['_read_only'] = True
+            if (not restricted and turn_settings.ENABLE_QUOTATIONS and not req.uploaded_files
+                    and not session_ctx.get("_decision") and not session_ctx.get("_purchase_button")):
                 from app.business.quote_saved_interaction import handle as handle_saved_quote
                 quote_messages = await handle_saved_quote(clean_text, context, session_ctx,
                     conversation_history_store, natural_pipeline)
@@ -567,7 +699,12 @@ async def handle_telegram_turn(
                     return quote_messages
             classification_started = time.perf_counter()
             last_llm_metrics.set(None)
-            intent_res = await natural_pipeline.analyze_input(clean_text, context, session_ctx)
+            if session_ctx.get("_decision"):
+                from app.domain.intent_schema import IntentAnalysisResult
+                command, cid = session_ctx["_decision"]
+                intent_res = IntentAnalysisResult(intent_type=f"action_{command}", confirmation_id=cid)
+            else:
+                intent_res = restricted or await natural_pipeline.analyze_input(clean_text, context, session_ctx)
             classification_ms = (time.perf_counter() - classification_started) * 1000
             route_meta = session_ctx.get("_route_meta") or {}
             llm_m = last_llm_metrics.get()
@@ -597,6 +734,7 @@ async def handle_telegram_turn(
                 turn_timeout.reschedule(asyncio.get_running_loop().time() + max(0.1, turn_deadline - time.time()))
             elif (intent_res.tool_name or "").startswith("sales.quotation."):
                 quotation_turn = True
+                quotation_readonly_turn = (intent_res.tool_name == "sales.quotation.collect")
                 turn_budget = 90.0
                 turn_deadline = turn_start_time + turn_budget
                 session_ctx['_turn_deadline'] = turn_deadline
@@ -666,7 +804,11 @@ async def handle_telegram_turn(
 
     try:
         async with asyncio.timeout(30.0) as turn_timeout:
-            messages = await _run_entire_turn()
+            token = current_actor.set(None)
+            try:
+                messages = await _run_entire_turn()
+            finally:
+                current_actor.reset(token)
     except HTTPException:
         raise
     except (asyncio.TimeoutError, asyncio.CancelledError):
@@ -675,6 +817,8 @@ async def handle_telegram_turn(
         messages = [format_error_message(ErrorCode.TURN_TIMEOUT)]
         if knowledge_turn:
             messages = ["Tra cứu Google Drive chưa hoàn tất trong thời gian cho phép. Hãy thử hỏi cụ thể hơn hoặc gửi link tệp."]
+        elif quotation_readonly_turn:
+            messages = ["Tra cứu dữ liệu báo giá từ Odoo bị quá thời gian phản hồi. Chưa có báo giá nào được tạo trên Odoo; thông tin đã nhập vẫn được giữ trong nháp. Bạn vui lòng nhắn “xem trước” hoặc “tiếp tục” để thử lại."]
         elif quotation_turn:
             messages = ['Chưa nhận được kết quả đầy đủ của bước xử lý báo giá. Hãy hỏi trạng thái theo số báo giá; không gửi lại thao tác để tránh thực hiện trùng.']
     except Exception as e:
@@ -746,6 +890,8 @@ async def run_workspace_read_plan(payload: WorkspaceReadPlanPayload):
 
 
 class WorkspaceJobCompletedPayload(BaseModel):
+    google_account_id: Optional[int] = None
+    google_selection_version: Optional[int] = None
     job_id: str
     user_id: int
     request_id: str
@@ -771,6 +917,11 @@ async def workspace_job_completed_webhook(payload: WorkspaceJobCompletedPayload)
             raise HTTPException(503, "Chưa xác minh được liên kết Telegram") from exc
         if (not identity or identity.get("user_id") != payload.user_id
                 or identity.get("telegram_binding_id") != payload.telegram_binding_id):
+            return {"status": "withheld", "job_id": payload.job_id, "messages": []}
+        if (not payload.google_account_id or not payload.google_selection_version
+                or payload.google_account_id != identity.get("google_account_id")
+                or payload.google_selection_version != identity.get("google_selection_version")):
+            # The originating job and its status remain in Gateway's scoped job ledger.
             return {"status": "withheld", "job_id": payload.job_id, "messages": []}
         drive_search = payload.service == "drive" and payload.operation == "knowledge.search"
         result = payload.result if isinstance(payload.result, dict) else {}
@@ -819,6 +970,9 @@ async def workspace_job_completed_webhook(payload: WorkspaceJobCompletedPayload)
             err = payload.error_message or payload.error_code or "Lỗi không xác định"
             msg_text = f"⚠️ Tác vụ Workspace (#{payload.job_id}) không thể hoàn tất: {err}"
 
+        token = current_actor.set(build_gateway_user_context({
+            **identity, "chat_id": payload.telegram_chat_id, "telegram_user_id": payload.telegram_user_id,
+        }))
         try:
             conversation_history_store.append_turn(
                 tenant=identity.get("tenant"),
@@ -833,6 +987,8 @@ async def workspace_job_completed_webhook(payload: WorkspaceJobCompletedPayload)
         except Exception as exc:
             logger.warning("Could not append callback turn to history: %s", exc)
             raise HTTPException(503, "Chưa lưu được kết quả Workspace") from exc
+        finally:
+            current_actor.reset(token)
         messages.append(msg_text)
 
     return {"status": "accepted", "job_id": payload.job_id, "messages": messages}

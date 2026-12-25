@@ -214,6 +214,7 @@ async def test_tasks_done_and_calendar_update_resolve_by_title_without_id():
     executor = UnifiedExecutor()
     ctx = GatewayUserContext(
         user_id=7, tenant="t", database="d", odoo_uid=1, telegram_binding_id="b1",
+        google_account_id=11, google_selection_version=3, google_account_email="a@example.test",
         permissions={"tasks.write", "calendar.write"},
     )
     fake_session = {

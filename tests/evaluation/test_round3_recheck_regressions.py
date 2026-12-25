@@ -532,7 +532,8 @@ async def test_stale_draft_preview_confirm_rejected(round3_test_env):
     hist_store: ConversationHistoryStore = env["history_store"]
     conf_svc: ConfirmationService = env["conf_service"]
     executor = UnifiedExecutor()
-    user_ctx = env["user_ctx"]
+    from dataclasses import replace
+    user_ctx = replace(env["user_ctx"], google_account_id=11, google_selection_version=3, google_account_email="a@example.test")
 
     # 1. Tạo draft v1
     hist_store.set_active_draft(

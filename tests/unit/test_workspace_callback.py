@@ -6,6 +6,7 @@ from app.core.config import Settings
 from app.main import create_application
 
 
+GOOGLE_PIN = {"google_account_id": 11, "google_selection_version": 3}
 CALLBACK_SECRET = "workspace-callback-gateway-fixture-secret"
 
 
@@ -31,6 +32,7 @@ def test_workspace_job_completed_webhook_auth_failure(client_with_agent_secret):
 
 def test_workspace_job_completed_webhook_success(client_with_agent_secret):
     payload = {
+        **GOOGLE_PIN,
         "job_id": "job_success_123",
         "user_id": 1,
         "request_id": "req_123",
@@ -45,7 +47,7 @@ def test_workspace_job_completed_webhook_success(client_with_agent_secret):
     
     with patch("app.services.conversation_history_store.conversation_history_store.append_turn") as mock_append, patch(
         "app.api.v1.internal.gateway_client.resolve_identity", new=AsyncMock(return_value={
-            "user_id": 1, "telegram_binding_id": "bound-test", "tenant": "test", "database": "test",
+            **GOOGLE_PIN, "user_id": 1, "telegram_binding_id": "bound-test", "tenant": "test", "database": "test",
         }),
     ):
         resp = client_with_agent_secret.post(
@@ -68,7 +70,7 @@ def test_drive_background_callback_answers_from_saved_evidence(client_with_agent
     from app.services.conversation_history_store import ConversationHistoryStore
     from app.api.v1 import internal
 
-    identity = {"user_id": 1, "telegram_binding_id": "bound-drive", "tenant": "test", "database": "test"}
+    identity = {**GOOGLE_PIN, "user_id": 1, "telegram_binding_id": "bound-drive", "tenant": "test", "database": "test"}
     monkeypatch.setattr(internal.gateway_client, "resolve_identity", AsyncMock(return_value=identity))
     monkeypatch.setattr(drive.gateway_client, "drive_knowledge", AsyncMock(side_effect=AssertionError("Downloaded again")))
     async def generate(question, evidence):
@@ -78,7 +80,7 @@ def test_drive_background_callback_answers_from_saved_evidence(client_with_agent
     monkeypatch.setattr(drive.rag_service, "answer_from_evidence", generate)
     store = ConversationHistoryStore(str(tmp_path / "history.db"))
     monkeypatch.setattr(internal, "conversation_history_store", store)
-    payload = {"job_id": "drive-bg", "user_id": 1, "request_id": "drive-turn", "status": "completed",
+    payload = {**GOOGLE_PIN, "job_id": "drive-bg", "user_id": 1, "request_id": "drive-turn", "status": "completed",
                "service": "drive", "operation": "knowledge.search", "telegram_chat_id": 7,
                "telegram_user_id": 7, "telegram_binding_id": "bound-drive",
                "result": {"status": "OK", "question": "PN22 còn bao nhiêu bộ?", "files": [
@@ -89,7 +91,8 @@ def test_drive_background_callback_answers_from_saved_evidence(client_with_agent
         response = client_with_agent_secret.post("/internal/v1/workspace/job-completed", json=payload,
                                                 headers={"Authorization": f"Bearer {CALLBACK_SECRET}"})
         assert response.status_code == 200
-        assert "https://drive.google.com/open?id=fixture" in response.json()["messages"][0]
+        assert "Nguồn: Kho.txt" in response.json()["messages"][0]
+        assert "https://" not in response.json()["messages"][0]
     assert len(store.get_session("test", 1, 7, "bound-drive", "test")["history"]) == 1
 
 
@@ -105,7 +108,7 @@ def test_indexed_drive_callback_guards_synthesis_and_delivery(
     from app.api.v1 import internal
     from app.knowledge import drive
 
-    identity = {"user_id": 1, "telegram_binding_id": "bound-drive", "tenant": "test", "database": "test"}
+    identity = {**GOOGLE_PIN, "user_id": 1, "telegram_binding_id": "bound-drive", "tenant": "test", "database": "test"}
     monkeypatch.setattr(internal.gateway_client, "resolve_identity", AsyncMock(return_value=identity))
     check = AsyncMock(side_effect=link_checks)
     monkeypatch.setattr(internal.gateway_client, "drive_link_is_current", check, raising=False)
@@ -117,6 +120,7 @@ def test_indexed_drive_callback_guards_synthesis_and_delivery(
     append = MagicMock()
     monkeypatch.setattr(internal.conversation_history_store, "append_turn", append)
     payload = {
+        **GOOGLE_PIN,
         "job_id": "drive-indexed", "user_id": 1, "request_id": "drive-turn", "status": "completed",
         "service": "drive", "operation": "knowledge.search", "telegram_chat_id": 7,
         "telegram_user_id": 7, "telegram_binding_id": "bound-drive",
@@ -147,7 +151,9 @@ def test_indexed_drive_callback_guards_synthesis_and_delivery(
     else:
         assert generate.await_args.args[1][0].content == "Tồn kho PN22 là 15 bộ."
     if expected == "accepted":
+        assert "PN22 còn 15 bộ." in data["messages"][0]
+        assert "Nguồn: Kho.txt" in data["messages"][0]
         assert "Mục tồn kho" in data["messages"][0]
-        assert "https://drive.google.com/open?id=stock-file" in data["messages"][0]
+        assert "https://" not in data["messages"][0]
     else:
         assert data["messages"] == []

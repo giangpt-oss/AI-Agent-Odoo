@@ -17,6 +17,8 @@ class ChatterOptions(BaseModel):
     note: str | None = None
     attendee_ids: list[int] | None = None
     attendee_queries: list[str] | None = Field(default=None, max_length=20)
+    mention_ids: list[int] | None = None
+    mention_queries: list[str] | None = Field(default=None, max_length=20)
 
 
 class ChatterTurn(BaseModel):

@@ -33,7 +33,7 @@ class OptionButtonsMessage(str):
 
     def __new__(cls, text: str, options: list[str]):
         msg = super().__new__(cls, text)
-        msg.options = [str(opt).strip()[:60] for opt in options if str(opt).strip()][:4]
+        msg.options = [str(opt).strip() for opt in options if str(opt).strip()][:4]
         return msg
 
 
@@ -261,6 +261,7 @@ class ConfirmationService:
         draft_id: Optional[str] = None,
         draft_version: Optional[int] = None,
         telegram_user_id: Optional[int] = None,
+        google_pin: Optional[Dict[str, int]] = None,
     ) -> Tuple[str, str]:
         """Tạo bản xem trước và lưu hành động chờ xác nhận với hạn 5 phút.
         Sinh operation_id cố định ngay lúc này để dùng xuyên suốt vòng đời.
@@ -273,6 +274,8 @@ class ConfirmationService:
         now_str = now.isoformat()
         expires_str = expires.isoformat()
         args_json = json.dumps(arguments, ensure_ascii=False)
+        if google_pin:
+            target_snapshot = {**(target_snapshot or {}), "_google_pin": google_pin}
         snap_json = json.dumps(target_snapshot, ensure_ascii=False) if target_snapshot else None
 
         with sqlite3.connect(self.db_path, timeout=20.0) as conn:
@@ -329,6 +332,8 @@ class ConfirmationService:
         """Tạo nhãn thân thiện cho người dùng cuối thay vì hiển thị mã kỹ thuật c_xxxxxxxx."""
         import re
 
+        if str(action or "").startswith(("gmail.", "calendar.", "workspace.")):
+            return "Thao tác Google"
         if result_json:
             try:
                 parsed = json.loads(result_json)

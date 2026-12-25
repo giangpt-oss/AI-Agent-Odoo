@@ -53,13 +53,13 @@ def _allowed_domains_for_context(context: GatewayUserContext) -> list[str]:
     perms = context.permissions
     domains = ["knowledge", "briefing"]
     mapping = [
-        ("calendar", ("calendar.",)),
-        ("gmail", ("gmail.",)),
-        ("drive", ("drive.",)),
-        ("docs", ("docs.", "drive.")),
-        ("sheets", ("sheets.", "drive.")),
-        ("slides", ("slides.", "drive.")),
-        ("odoo", ("odoo.", "sales.", "inventory.", "accounting.")),
+        ("calendar", ("calendar.", "workspace.calendar.")),
+        ("gmail", ("gmail.", "workspace.gmail.")),
+        ("drive", ("drive.", "workspace.drive.")),
+        ("docs", ("docs.", "drive.", "workspace.docs.", "workspace.drive.")),
+        ("sheets", ("sheets.", "drive.", "workspace.sheets.", "workspace.drive.")),
+        ("slides", ("slides.", "drive.", "workspace.slides.", "workspace.drive.")),
+        ("odoo", ("odoo.", "sales.", "purchases.", "stock.", "inventory.", "accounting.")),
         ("crm", ("crm.",)),
         ("quotation", ("sales.", "odoo.")),
         ("reports", ("odoo.", "sales.", "crm.")),
@@ -198,6 +198,8 @@ def _extract_valid_lists(
     """Return valid, permission-checked, same-account displayed lists from last_read."""
     if not session_context:
         return {}
+    from app.services.context_scope import filter_session
+    session_context = filter_session(session_context, context)
     last_read = session_context.get("last_read") or session_context.get("last_read_data")
     if not isinstance(last_read, dict):
         return {}
@@ -363,6 +365,8 @@ class TurnRouter:
         context: GatewayUserContext,
         session_context: Optional[dict[str, Any]],
     ) -> str:
+        from app.services.context_scope import filter_session
+        session_context = filter_session(session_context, context)
         blocks: list[str] = []
         if not session_context:
             return ""

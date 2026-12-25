@@ -16,7 +16,7 @@ async def request(context, method: str, path: str, payload=None) -> dict[str, An
     try:
         slow = (path.startswith('business/') or path.startswith('quotations/pdf-')
                 or path.startswith('quotations/approval-') or path == 'quotations/optional-defaults')
-        async with httpx.AsyncClient(timeout=90.0 if slow else 12.0) as client:
+        async with httpx.AsyncClient(timeout=90.0 if slow else 40.0) as client:
             kwargs = {"headers": gateway_client._headers()}
             if method == "GET":
                 kwargs["params"] = {**scope(context), **(payload or {})}

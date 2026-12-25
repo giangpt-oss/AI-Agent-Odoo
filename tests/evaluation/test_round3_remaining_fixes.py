@@ -35,6 +35,7 @@ def remaining_fixes_env(tmp_path):
     hist_store = ConversationHistoryStore(db_path=str(sess_db))
 
     user_ctx = GatewayUserContext(
+        google_account_id=11, google_selection_version=3, google_account_email="a@example.test",
         user_id=1,
         tenant="https://erp.mycompany.com",
         database="prod_db",
@@ -280,10 +281,12 @@ async def test_direct_email_without_draft_succeeds(remaining_fixes_env):
     cid, _ = conf_svc.create_confirmation(
         user_id=1, chat_id=999, telegram_binding_id=user_ctx.telegram_binding_id,
         action="gmail.send", arguments={"to": "direct@example.com", "subject": "Direct", "body": "Direct body"},
+        owner_key=user_ctx.owner_key, google_pin={"google_account_id": 11, "google_selection_version": 3},
         preview_text="Gửi email trực tiếp", draft_id=None, draft_version=None,
     )
 
     mock_gw = AsyncMock()
+    mock_gw.resolve_identity.return_value = vars(user_ctx)
     mock_gw.execute_action.return_value = {"status": "completed", "result": {"message_id": "msg_direct_999"}}
     with (
         patch("app.services.unified_executor.confirmation_service", conf_svc),

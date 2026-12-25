@@ -160,7 +160,6 @@ class SearchFilesSkill(BaseSkill):
     async def execute(self, context: SkillExecutionContext, **kwargs) -> Any:
         import os
         import time
-        from pathlib import Path
         
         query = kwargs.get("query", "").lower()
         extension = kwargs.get("extension", "").lower()

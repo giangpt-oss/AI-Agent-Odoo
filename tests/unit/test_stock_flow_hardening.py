@@ -70,7 +70,8 @@ async def test_stock_validate_preserves_zero_quantity_and_asks_backorder_choice(
     # Partial delivery (6 + 0 < 10) WITHOUT backorder choice -> must ask user for backorder choice!
     res_ask = await orig_read(
         "business.stock_flow",
-        {"picking_name": "WH/OUT/00011", "action": "validate"},
+        {"picking_name": "WH/OUT/00011", "action": "validate",
+         "lines": [{"id": 1001, "quantity": 6}, {"id": 1002, "quantity": 0}]},
         context={},
     )
     assert not draft_calls
@@ -79,7 +80,8 @@ async def test_stock_validate_preserves_zero_quantity_and_asks_backorder_choice(
     # Partial delivery WITH explicit backorder='cancel' -> preserves 0.0 on line 1002!
     res_ok = await orig_read(
         "business.stock_flow",
-        {"picking_name": "WH/OUT/00011", "action": "validate", "backorder": "cancel"},
+        {"picking_name": "WH/OUT/00011", "action": "validate", "backorder": "cancel",
+         "lines": [{"id": 1001, "quantity": 6}, {"id": 1002, "quantity": 0}]},
         context={},
     )
     assert res_ok == ["DRAFT_STARTED"]
@@ -118,7 +120,7 @@ async def test_stock_return_deducts_prior_returned_quantity(monkeypatch):
 
     res = await orig_read(
         "business.stock_flow",
-        {"picking_name": "WH/OUT/00020", "action": "return"},
+        {"picking_name": "WH/OUT/00020", "action": "return", "lines": [{"move_id": 200, "quantity": 6}]},
         context={},
     )
     assert res == ["DRAFT_STARTED"]

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from datetime import datetime
-from typing import Any, Optional
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Literal, Optional
 
 _PO_NAME_RE = re.compile(r"\b(P(?:O)?\d{3,})\b", re.I)
 
@@ -48,6 +49,14 @@ def is_cancel_draft_phrase(text: str) -> bool:
     ))
 
 
+def is_resume_purchase_draft_phrase(text: str) -> bool:
+    folded = fold_vi(text).rstrip(".!?")
+    return bool(re.fullmatch(
+        r"(?:quay lai|tiep tuc|mo lai|tro lai|ve lai)(?:\s+(?:voi|lam|tao|soan))?\s+(?:nhap\s+)?(?:don mua(?: hang)?|rfq|yeu cau bao gia mua(?: hang)?)(?:\s+(?:nay|do|truoc|nhe|nha|di))?",
+        folded,
+    ))
+
+
 def fold_vi(text: str) -> str:
     """Fold Vietnamese accents and whitespace for robust comparison."""
     s = unicodedata.normalize("NFD", (text or "").replace("đ", "d").replace("Đ", "D"))
@@ -55,30 +64,107 @@ def fold_vi(text: str) -> str:
     return re.sub(r"\s+", " ", s.casefold()).strip()
 
 
-def parse_purchase_date(raw: str) -> Optional[str]:
-    """Parse DD/MM/YYYY, DD-MM-YYYY, or YYYY-MM-DD into Odoo UTC ISO datetime string."""
-    s = (raw or "").strip()
-    if not s:
+_VI_ORDINAL_WORDS: dict[str, int] = {
+    "dau tien": 1,
+    "dau": 1,
+    "nhat": 1,
+    "mot": 1,
+    "hai": 2,
+    "nhi": 2,
+    "ba": 3,
+    "tu": 4,
+    "bon": 4,
+    "nam": 5,
+    "sau": 6,
+    "bay": 7,
+    "tam": 8,
+    "chin": 9,
+    "muoi": 10,
+}
+
+_VI_ORDINAL_TOKEN = r"\d+|dau tien|dau|nhat|mot|hai|nhi|ba|tu|bon|nam|sau|bay|tam|chin|muoi"
+_VI_SUPPLIER_NOUN = r"nha cung cap|ncc"
+_VI_PRODUCT_NOUN = r"san pham|sp|mat hang|hang hoa"
+_VI_ENTITY_NOUN = rf"{_VI_SUPPLIER_NOUN}|{_VI_PRODUCT_NOUN}"
+_VI_GENERIC_NOUN = r"muc|cai|dong|so|ket qua|lua chon|phuong an"
+
+_VI_ORDINAL_RE = re.compile(
+    rf"^(?:"
+    rf"(?:chon\s+)?(?:(?P<kind1>{_VI_ENTITY_NOUN})\s+)?(?:(?:{_VI_GENERIC_NOUN})\s+)?thu\s+(?P<ord1>{_VI_ORDINAL_TOKEN})"
+    rf"|chon\s+(?:(?P<kind2>{_VI_ENTITY_NOUN})\s+)?(?:(?:{_VI_GENERIC_NOUN})\s+)?(?P<ord2>{_VI_ORDINAL_TOKEN})"
+    rf"|(?P<kind3>{_VI_ENTITY_NOUN})\s+(?:so\s+)?(?P<ord3>{_VI_ORDINAL_TOKEN})"
+    rf")$"
+)
+
+
+@dataclass(frozen=True)
+class OrdinalSelection:
+    index: int
+    target_kind: Optional[Literal["supplier", "product"]] = None
+
+
+def _normalize_ordinal_kind(raw_kind: Optional[str]) -> Optional[Literal["supplier", "product"]]:
+    if not raw_kind:
         return None
-    m_dmy = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?", s)
-    if m_dmy:
-        day, month, year = int(m_dmy[1]), int(m_dmy[2]), int(m_dmy[3])
-        hour, minute, sec = int(m_dmy[4] or 0), int(m_dmy[5] or 0), int(m_dmy[6] or 0)
-        try:
-            dt = datetime(year, month, day, hour, minute, sec)
-            return dt.strftime("%Y-%m-%d %H:%M:%S+00:00")
-        except ValueError:
-            return None
-    m_iso = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(?:Z|[+-]\d{2}:?\d{2})?)?", s)
-    if m_iso:
-        year, month, day = int(m_iso[1]), int(m_iso[2]), int(m_iso[3])
-        hour, minute, sec = int(m_iso[4] or 0), int(m_iso[5] or 0), int(m_iso[6] or 0)
-        try:
-            dt = datetime(year, month, day, hour, minute, sec)
-            return dt.strftime("%Y-%m-%d %H:%M:%S+00:00")
-        except ValueError:
-            return None
+    if raw_kind in ("nha cung cap", "ncc"):
+        return "supplier"
+    if raw_kind in ("san pham", "sp", "mat hang", "hang hoa"):
+        return "product"
     return None
+
+
+def parse_vi_ordinal_target(text: str) -> Optional[OrdinalSelection]:
+    """Parse Vietnamese ordinal selection preserving entity kind (supplier/product/generic)."""
+    folded = fold_vi(text).rstrip(".!?")
+    if not folded:
+        return None
+    m = _VI_ORDINAL_RE.fullmatch(folded)
+    if not m:
+        return None
+    tok = m["ord1"] or m["ord2"] or m["ord3"]
+    if tok.isdigit():
+        val = int(tok)
+        if val < 1:
+            return None
+    else:
+        val = _VI_ORDINAL_WORDS.get(tok)
+        if val is None:
+            return None
+    raw_kind = m["kind1"] or m["kind2"] or m["kind3"]
+    return OrdinalSelection(index=val, target_kind=_normalize_ordinal_kind(raw_kind))
+
+
+def parse_vi_ordinal_selection(text: str) -> Optional[int]:
+    """Parse explicit Vietnamese ordinal selection phrases like 'chọn thứ hai', 'mục thứ 2', 'chọn số 2'."""
+    sel = parse_vi_ordinal_target(text)
+    return sel.index if sel is not None else None
+
+
+def parse_purchase_date(raw: str, timezone: str = "UTC") -> Optional[str]:
+    """Honor explicit offsets. A date without a clock keeps its calendar day."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    text = (raw or "").strip()
+    date = re.fullmatch(
+        r"(?:(\d{1,2})[/-](\d{1,2})[/-](\d{4})|(\d{4})-(\d{1,2})-(\d{1,2}))"
+        r"(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:?[0-5]\d)?)?", text,
+    )
+    if not date:
+        return None
+    try:
+        dt = datetime(int(date[3] or date[4]), int(date[2] or date[5]), int(date[1] or date[6]),
+                      int(date[7] or 0), int(date[8] or 0), int(date[9] or 0))
+        if offset := date[10]:
+            dt = datetime.fromisoformat(dt.isoformat() + offset).astimezone(UTC)
+        elif date[7] is not None:
+            zone = ZoneInfo(timezone or "UTC")
+            local = dt.replace(tzinfo=zone)
+            if local.utcoffset() != local.replace(fold=1).utcoffset():
+                return None  # ambiguous or nonexistent local time
+            dt = local.astimezone(UTC)
+        return dt.strftime("%Y-%m-%d %H:%M:%S+00:00")
+    except (ValueError, OverflowError, ZoneInfoNotFoundError):
+        return None
 
 
 def payment_term_candidates(query: str) -> list[str]:
@@ -121,83 +207,53 @@ def parse_price_value(raw: str) -> Optional[float]:
         return None
 
 
-def _recent_po_from_history(history: Optional[list[dict[str, Any]]]) -> Optional[str]:
-    if not history:
-        return None
-    for msg in reversed(history[-8:]):
-        content = str(msg.get("content") or "")
-        found = _PO_NAME_RE.findall(content)
-        if found:
-            return found[-1].upper()
-    return None
-
-
-def _po_from_last_read(last_read: Optional[dict[str, Any]]) -> Optional[str]:
-    if not isinstance(last_read, dict):
-        return None
-    res = last_read.get("business_action_result")
-    if isinstance(res, dict):
-        inner = res.get("result") if isinstance(res.get("result"), dict) else res
-        rec = inner.get("record") if isinstance(inner, dict) else None
-        if isinstance(rec, dict):
-            name = str(rec.get("name") or rec.get("display_name") or "").strip()
-            if _PO_NAME_RE.fullmatch(name):
-                return name.upper()
-    return None
-
-
 def interpret_purchase_flow(
     text: str,
     history: Optional[list[dict[str, Any]]] = None,
     last_read: Optional[dict[str, Any]] = None,
+    *, session_context=None, owner_key=None,
 ) -> Optional[dict[str, Any]]:
     """Parse lifecycle actions on an existing Odoo RFQ / PO (confirm, approve, reject, cancel, draft, copy, delete, send)."""
     clean = (text or "").strip()
     if not clean:
         return None
-    lower = clean.casefold()
+    from app.services.reference_resolver import resolve_reference
+    lower = fold_vi(clean)
     # Never hijack read/report/question turns
-    if "?" in clean or re.match(r"^(?:xem|tra cứu|kiểm tra|liệt kê|báo cáo|cho tôi xem|tình trạng|trạng thái)\b", lower):
+    if "?" in clean or re.match(r"^(?:xem|tra cuu|kiem tra|liet ke|bao cao|cho toi xem|tinh trang|trang thai)\b", lower):
+        return None
+    if re.search(r"\b(?:khong|dung|chua|chi xem|thong tin|gui (?:cho )?(?:toi|minh|em)|cho (?:toi|minh|em)|roi gui)\b", lower):
         return None
     names = _PO_NAME_RE.findall(clean)
-    if len(names) > 1:
+    if not names and not re.search(r"\bdon (?:mua|do|nay)|rfq|yeu cau bao gia mua", lower) and not (
+            (session_context or {}).get("reply_to_message_id") and (last_read or {}).get("purchase_results")):
         return None
-    explicit_po_noun = bool(re.search(r"đơn mua|rfq|yêu cầu báo giá mua", lower))
-    if len(names) == 1:
-        po_name = names[0].upper()
-    elif explicit_po_noun:
-        po_name = _recent_po_from_history(history) or _po_from_last_read(last_read) or ""
-        if not po_name and re.search(r"(?:hủy|huỷ)\s+(?:tạo|lập|nháp)", lower):
-            return None
-    else:
-        return None
-
-    # Negative guard ("không duyệt" is reject, "không hủy / đừng xác nhận" is negated)
-    if re.search(r"\b(?:đừng|chưa)\b", lower):
+    if re.search(r"huy\s+(?:tao|lap|nhap)", lower):
         return None
 
     action: Optional[str] = None
-    if re.search(r"từ chối|không duyệt|reject", lower):
+    if re.search(r"tu choi|reject", lower):
         action = "reject"
-    elif re.search(r"(?:đưa|chuyển|khôi phục|mở lại).*(?:về\s+)?nháp|set\s+to\s+draft", lower):
+    elif re.search(r"(?:dua|chuyen|khoi phuc|mo lai).*(?:ve\s+)?nhap|set\s+to\s+draft", lower):
         action = "draft"
-    elif re.search(r"sao chép|nhân bản|copy|duplicate", lower):
+    elif re.search(r"sao chep|nhan ban|copy|duplicate", lower):
         action = "copy"
-    elif re.search(r"\bxóa\b|\bxoá\b|\bdelete\b", lower):
+    elif re.search(r"\bxoa\b|\bdelete\b", lower):
         action = "delete"
-    elif re.search(r"\bhủy\b|\bhuỷ\b|\bcancel\b", lower):
+    elif re.search(r"\bhuy\b|\bcancel\b", lower):
         action = "cancel"
-    elif re.search(r"\b(?:gửi|send)\b", lower) and re.search(r"rfq|đơn mua|mail|email|nhà cung cấp|ncc", lower):
+    elif re.search(r"\b(?:gui|send)\b", lower) and re.search(r"rfq|nha cung cap|ncc|@", lower):
         action = "send"
-    elif re.search(r"\b(?:phê duyệt|duyệt|approve)\b", lower):
+    elif re.search(r"\b(?:phe duyet|duyet|approve)\b", lower):
         action = "approve"
-    elif re.search(r"\b(?:xác nhận|chốt|confirm)\b", lower):
+    elif re.search(r"\b(?:xac nhan|chot|confirm)\b", lower):
         action = "confirm"
 
     if not action:
         return None
 
-    result: dict[str, Any] = {"action": action, "purchase_name": po_name}
+    reference = resolve_reference(lower, names, last_read or {}, session_context, owner_key)
+    result: dict[str, Any] = {"action": action, "purchase_name": "", **reference}
     if action == "send":
         emails = re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", clean)
         if emails:
@@ -211,7 +267,7 @@ def interpret_purchase_flow(
     return result
 
 
-def _extract_optional_fields(text: str) -> tuple[str, dict[str, Any]]:
+def _extract_optional_fields(text: str, timezone: str) -> tuple[str, dict[str, Any]]:
     """Strip and extract optional purchase fields (date_planned, payment_term, partner_ref, notes) from text."""
     extra: dict[str, Any] = {}
     rest = text
@@ -251,11 +307,11 @@ def _extract_optional_fields(text: str) -> tuple[str, dict[str, Any]]:
 
     # Planned delivery date
     m_date = re.search(
-        r"(?:[,;.\n]\s*|\s+)(?:ngày nhận(?:\s+dự kiến)?|ngày giao(?:\s+dự kiến)?|giao ngày|nhận ngày)\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{1,2}-\d{1,2})",
+        r"(?:[,;.\n]\s*|\s+)(?:ngày nhận(?:\s+dự kiến)?|ngày giao(?:\s+dự kiến)?|giao ngày|nhận ngày)\s*[:\-]?\s*((?:\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{1,2}-\d{1,2})(?:[T ]\d{1,2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?)",
         rest, re.I,
     )
     if m_date:
-        parsed_dt = parse_purchase_date(m_date[1])
+        parsed_dt = parse_purchase_date(m_date[1], timezone)
         if parsed_dt:
             extra["date_planned"] = parsed_dt
         rest = (rest[:m_date.start()] + " " + rest[m_date.end():]).strip()
@@ -355,10 +411,10 @@ def _parse_product_segments(raw_items: str, default_date_planned: Optional[str] 
     return lines
 
 
-def interpret_purchase_create(text: str) -> Optional[dict[str, Any]]:
+def interpret_purchase_create(text: str, timezone: str = "UTC") -> Optional[dict[str, Any]]:
     """Parse Vietnamese natural-language RFQ / purchase order creation requests."""
     clean = (text or "").strip()
-    if not clean:
+    if not clean or re.search(r"\b(?:roi gui|sau do gui|va gui|dung gui|khong gui)\b", fold_vi(clean)):
         return None
     lower = clean.casefold()
     if "?" in clean or re.match(r"^(?:xem|tra cứu|kiểm tra|liệt kê|báo cáo)\b", lower):
@@ -409,7 +465,7 @@ def interpret_purchase_create(text: str) -> Optional[dict[str, Any]]:
     if not body or body.casefold() in {"mới", "hàng", "hàng mới", "giúp tôi", "cho tôi", "nhé", "đi", "đê"}:
         return {"action": "start"}
 
-    body, extra = _extract_optional_fields(body)
+    body, extra = _extract_optional_fields(body, timezone)
     body = re.sub(r"\.\s*Dùng giá và thuế Odoo[.!]?$", "", body, flags=re.I).strip()
 
     supplier: Optional[str] = None
@@ -444,7 +500,7 @@ def interpret_purchase_create(text: str) -> Optional[dict[str, Any]]:
         # Multi-line one-shot: e.g. "Tạo đơn mua hàng\nPagani\nMáy ET800\nsố lượng 5"
         multi = interpret_purchase_draft_reply(
             body,
-            {"draft_type": "business", "business_action": "business.purchases.create", "business_data": {}},
+            {"draft_type": "business", "business_action": "business.purchases.create", "business_data": {}}, timezone,
         )
         if multi:
             supplier = multi.get("supplier_query")
@@ -501,7 +557,7 @@ def interpret_purchase_create(text: str) -> Optional[dict[str, Any]]:
     return payload
 
 
-def interpret_purchase_draft_reply(text: str, active_draft: dict[str, Any]) -> Optional[dict[str, Any]]:
+def interpret_purchase_draft_reply(text: str, active_draft: dict[str, Any], timezone: str = "UTC") -> Optional[dict[str, Any]]:
     """Interpret a follow-up reply while a business.purchases.create draft is active."""
     if not active_draft or active_draft.get("business_action") != "business.purchases.create":
         return None
@@ -510,12 +566,14 @@ def interpret_purchase_draft_reply(text: str, active_draft: dict[str, Any]) -> O
         return None
     if is_cancel_draft_phrase(clean):
         return {"action": "cancel"}
+    if parse_vi_ordinal_target(clean) is not None:
+        return None
 
     saved = active_draft.get("business_data") or {}
     has_supplier = bool((saved.get("values") or {}).get("partner_id"))
     has_lines = bool(saved.get("lines"))
 
-    body, extra = _extract_optional_fields(clean)
+    body, extra = _extract_optional_fields(clean, timezone)
     payload: dict[str, Any] = {"action": "update", **extra}
 
     # Multi-line reply: e.g. line 1 = supplier name ("GOLD GULF INT'L TRADE CO., LTD - NA"),
@@ -620,13 +678,34 @@ def interpret_purchase_draft_reply(text: str, active_draft: dict[str, Any]) -> O
             payload["lines"] = lines
             return payload
 
-    # Never hijack off-topic/RAG/workspace questions or bare refusals into supplier lookup
-    if _OFF_TOPIC_OR_QUERY_RE.search(clean) or re.match(r"^(?:không|khong|đừng|dung|chưa|chua)\b", body.casefold()):
+    # Never hijack off-topic/RAG/workspace questions, bare refusals, resume phrases, or ordinal selections into supplier/product lookup
+    if (
+        _OFF_TOPIC_OR_QUERY_RE.search(clean)
+        or re.match(r"^(?:không|khong|đừng|dung|chưa|chua)\b", body.casefold())
+        or parse_vi_ordinal_selection(clean) is not None
+        or is_resume_purchase_draft_phrase(clean)
+    ):
         return None
 
     # If supplier is still missing and user replied with a plain name
     if not has_supplier and body:
         payload["supplier_query"] = body
+        return payload
+
+    # If supplier is already chosen and no lines/pending product yet, treat a plain product name reply
+    # as pending_product_query so the next turn ('2 cái') pairs deterministically without guessing.
+    if (
+        has_supplier
+        and not has_lines
+        and not active_draft.get("pending_product_query")
+        and not active_draft.get("pending_lines")
+        and body
+        and not re.fullmatch(r"\d+(?:[.,]\d+)?", body)
+        and fold_vi(body).rstrip(".!?") not in {
+            "xac nhan", "dong y", "ok", "co", "xem truoc", "bo qua", "tiep tuc", "skip",
+        }
+    ):
+        payload["pending_product_query"] = body
         return payload
 
     if extra and (has_supplier or has_lines):

@@ -15,64 +15,78 @@ from app.business.purchase_local import (
 _PICKING_NAME_RE = re.compile(r"\b([A-Z0-9]{2,10}/(?:OUT|IN|INT|PICK|PACK|RET|POS|QC)/\d{3,})\b", re.I)
 
 
-def _recent_picking_from_history(history: Optional[list[dict[str, Any]]]) -> Optional[str]:
-    if not history:
-        return None
-    for msg in reversed(history[-8:]):
-        content = str(msg.get("content") or "")
-        found = _PICKING_NAME_RE.findall(content)
-        if found:
-            return found[-1].upper()
-    return None
+_CHOICE = re.compile(
+    r"\b(?P<cancel>khong tao (?:backorder|phieu (?:cho )?phan con lai)|(?:huy|ket thuc) phan con lai|"
+    r"no backorder|cancel backorder)\b|\b(?P<create>tao (?:backorder|phieu (?:cho )?phan con lai)|create backorder)\b"
+)
+
+
+def _execution_lines(text: str) -> list[dict[str, Any]]:
+    lines = []
+    for segment in re.split(r";|,(?!\d)|\bva\b", text):
+        item = {}
+        for key, pattern in (
+            ("id", r"\bdong\s*#?\s*(\d+)\b"),
+            ("move_id", r"\b(?:lenh|move)\s*#?\s*(\d+)\b"),
+            ("lot", r"\b(?:lo|lot|serial)\s*[:#]?\s*([\w./-]+)"),
+        ):
+            matches = re.findall(pattern, segment)
+            if len(matches) > 1:
+                return []
+            if matches:
+                item[key] = matches[0] if key == "lot" else int(matches[0])
+                segment = re.sub(pattern, " ", segment)
+        amounts = list(re.finditer(r"(?<![\w/])[-+]?\d+(?:[.,]\d+)?", segment))
+        if len(amounts) != 1:
+            if amounts or item:
+                return []
+            continue
+        amount = amounts[0]
+        item["quantity"] = float(amount.group().replace(",", "."))
+        suffix = segment[amount.end():].strip(" .")
+        if suffix and suffix not in ("thoi", "hang"):
+            item["unit"] = suffix
+        lines.append(item)
+    return lines
 
 
 def interpret_stock_flow(text: str, history: Optional[list[dict[str, Any]]] = None) -> Optional[dict[str, Any]]:
-    """Parse lifecycle actions on an existing Odoo delivery/receipt/transfer picking."""
-    clean = (text or "").strip()
-    if not clean:
+    """Keep stock operations scoped to an explicit picking, never a code copied from chat history."""
+    names = _PICKING_NAME_RE.findall(text or "")
+    if len(names) != 1 or "?" in text:
         return None
-    lower = clean.casefold()
-    if "?" in clean or re.match(r"^(?:xem|tra cứu|kiểm tra tình trạng|kiểm tra trạng thái|liệt kê|báo cáo|cho tôi xem)\b", lower):
+    body = fold_vi(_PICKING_NAME_RE.sub(" ", text).replace("\n", ";"))
+    choices = {m.lastgroup for m in _CHOICE.finditer(body)}
+    body = _CHOICE.sub("", body)
+    if len(choices) > 1 or re.search(r"\b(?:dung|chua|khong|xem|tra cuu|kiem tra (?:tinh trang|trang thai)|liet ke|bao cao)\b", body):
         return None
-
-    names = _PICKING_NAME_RE.findall(clean)
-    if len(names) > 1:
+    # Nouns such as "phiếu nhập kho" do not imply an instruction to receive stock.
+    body = re.sub(r"\b(?:phieu|don|lenh) (?:nhap kho|xuat kho|giao hang|chuyen kho|kho)\b", "", body)
+    actions = set()
+    for op, pattern in (
+        ("unreserve", r"bo giu hang|huy giu hang|unreserve"),
+        ("reserve", r"giu hang|kiem tra ton|kiem tra kha dung|reserve|check availability"),
+        ("return", r"tra hang|hoan tra|return|tra(?=\s+[-+]?\d)"),
+        ("cancel", r"huy|cancel"),
+        ("confirm", r"xac nhan|confirm"),
+        ("validate", r"hoan tat|xac thuc|xuat kho|nhap kho|giao xong|validate|done|thuc (?:giao|nhap|nhan)|giao|nhap"),
+    ):
+        body, count = re.subn(rf"\b(?:{pattern})\b", " ", body)
+        if count:
+            actions.add(op)
+    if len(actions) != 1:
         return None
-    if len(names) == 1:
-        picking_name = names[0].upper()
-    elif re.search(r"phiếu giao|đơn giao|phiếu nhập kho|phiếu chuyển kho|phiếu kho|giao hàng", lower):
-        picking_name = _recent_picking_from_history(history)
-        if not picking_name:
-            return None
-    else:
-        return None
-
-    if re.search(r"\b(?:đừng|chưa)\b", lower):
-        return None
-
-    action: Optional[str] = None
-    if re.search(r"bỏ giữ hàng|hủy giữ hàng|unreserve", lower):
-        action = "unreserve"
-    elif re.search(r"giữ hàng|kiểm tra tồn|kiểm tra khả dụng|reserve|check availability", lower):
-        action = "reserve"
-    elif re.search(r"trả hàng|hoàn trả|return", lower):
-        action = "return"
-    elif re.search(r"hoàn tất|xác thực|xuất kho|nhập kho|giao xong|validate|done", lower):
-        action = "validate"
-    elif re.search(r"\bhủy\b|\bhuỷ\b|\bcancel\b", lower):
-        action = "cancel"
-    elif re.search(r"\bxác nhận\b|\bconfirm\b", lower):
-        action = "confirm"
-
-    if not action:
-        return None
-
-    result: dict[str, Any] = {"action": action, "picking_name": picking_name}
-    if action == "validate":
-        if re.search(r"không tạo backorder|hủy phần còn lại|no backorder|cancel backorder", lower):
-            result["backorder"] = "cancel"
-        else:
-            result["backorder"] = "create"
+    action = actions.pop()
+    result = {"action": action, "picking_name": names[0].upper()}
+    if action in ("validate", "return"):
+        location = re.search(r"\b(?:vi tri|location)\s*(?:id)?\s*#?(\d+)\b", body)
+        if location and action == "return":
+            result["location_id"] = int(location[1])
+            body = body[:location.start()] + body[location.end():]
+        if lines := _execution_lines(body):
+            result["lines"] = lines
+    if action == "validate" and choices:
+        result["backorder"] = choices.pop()
     return result
 
 
