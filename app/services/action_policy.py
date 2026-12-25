@@ -12,12 +12,12 @@ class Effect(Enum):
     EXECUTE = "execute"
 
 
-EXECUTION = {"business.purchase_approval_button", "reports.cancel"}
+EXECUTION = {"business.purchase_approval_button", "business.crm_button", "business.crm_edit", "reports.cancel"}
 COLLECT = {"business.draft", "sales.quotation.draft", "sales.quotation.collect"}
 PREVIEW = {
     "business.purchase_flow", "business.purchase_create", "business.purchase_update",
     "business.stock_create", "business.stock_flow", "business.quotation_flow",
-    "business.quotation_chatter",
+    "business.quotation_chatter", "business.crm_flow", "business.rental_flow",
 }
 PURCHASE_COMMAND = {
     "purchase_edit": "edit", "purchase_approve": "submit", "purchase_grant": "approve",
@@ -70,6 +70,14 @@ def allows(intent, registry, session, *, read_only=False):
     if intent.tool_name == "business.purchase_approval_button":
         params = intent.parameters
         return bool(not read_only and session.get("_purchase_button") == (params.get("action"), params.get("token")))
+    if intent.tool_name == "business.crm_button":
+        params = intent.parameters
+        return bool(not read_only and session.get("_crm_button") == (params.get("action"), params.get("token")))
+    if intent.tool_name == "business.crm_edit":
+        target = intent.parameters.get("confirmation_id")
+        return bool(not read_only and target and session.get("_decision") == ("edit", target))
+    if intent.tool_name == "business.crm_flow":
+        return not read_only
     if intent.tool_name == "reports.cancel":
         report_id = intent.parameters.get("report_id")
         return bool(not read_only and report_id and session.get("_user_text") == f"/report cancel {report_id}")
@@ -78,8 +86,15 @@ def allows(intent, registry, session, *, read_only=False):
     return safe_for_model(registry.get_tool(intent.tool_name), read_only)
 
 
+CRM_COMMAND = {
+    "crm_quote": "quote",
+    "crm_rental": "rental",
+    "crm_won": "won",
+    "crm_lost": "lost",
+}
+
 BUTTON_COMMAND = re.compile(
-    r"/(confirm|cancel|(?:purchase|quote)_(?:edit|approve|grant|feedback|reject)|quote_skip|quote_zero_ok|quote_zero_retry|quote_accept_diff|quote_recheck)"
+    r"/(confirm|edit|cancel|(?:purchase|quote)_(?:edit|approve|grant|feedback|reject)|quote_skip|quote_zero_ok|quote_zero_retry|quote_accept_diff|quote_recheck|crm_quote|crm_rental|crm_won|crm_lost)"
     r"(?:@\w+)?(?:\s+(\S+))?", re.I
 )
 
@@ -108,10 +123,10 @@ def bind_decision(req, context, session, button_only):
                 verb = "cancel" if m_explicit.group(1).casefold() == "hủy" else "confirm"
                 session["_decision"] = (verb, m_explicit.group(2))
                 return True
-        return not re.match(r"^/(?:quote|purchase)_(?:edit|approve|grant|feedback|reject|skip|zero_ok|zero_retry|accept_diff|recheck)\b", text, re.I)
+        return not re.match(r"^/(?:quote|purchase)_(?:edit|approve|grant|feedback|reject|skip|zero_ok|zero_retry|accept_diff|recheck)\b|^/crm_(?:quote|rental|won|lost)\b", text, re.I)
     raw_cmd, target = match.groups()
     cmd = raw_cmd.lower()
-    if cmd in ("confirm", "cancel"):
+    if cmd in ("confirm", "edit", "cancel"):
         if not target or not re.fullmatch(r"(?:c|conf)_[a-zA-Z0-9_-]+", target):
             return False
         if not event and (button_only or req.uploaded_files):
@@ -122,6 +137,8 @@ def bind_decision(req, context, session, button_only):
         return False
     if cmd in PURCHASE_COMMAND:
         session["_purchase_button"] = (PURCHASE_COMMAND[cmd], target)
+    if cmd in CRM_COMMAND:
+        session["_crm_button"] = (CRM_COMMAND[cmd], target)
     return True
 
 
@@ -130,7 +147,7 @@ def matches_delivery(event, ledger, context, cache_scope):
     from app.services.confirmation_service import ConfirmationPreview, OptionButtonsMessage
     from app.services.turn_ledger import decode_messages
 
-    if not event or event.command not in ("confirm", "cancel", "option"):
+    if not event or event.command not in ("confirm", "edit", "cancel", "option"):
         return True  # PDF and skip tokens are validated by their dedicated workflows.
     source = ledger.get_turn_record(event.source_request_id)
     if (not source or source["status"] != "completed" or not source.get("messages_json")

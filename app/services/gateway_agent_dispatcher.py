@@ -121,7 +121,11 @@ class GatewayAgentDispatcher:
         if email_send_match:
             return await self._prepare_email_send(context, chat_id, email_send_match)
 
-        # 4.7 CRM - Tạo CRM Lead
+        # P0.0a: Block legacy /crm slash commands before any parser, draft mutation or AI call.
+        if re.match(r"^/crm(?:@\w+)?(?:\s|$)", clean_text, re.IGNORECASE):
+            return ["Lệnh cũ /crm đã ngừng hỗ trợ. Bạn có thể nhắn tự nhiên, ví dụ: “Cho tôi xem các cơ hội đang theo đuổi”."]
+
+        # 4.7 CRM - Tạo CRM Lead (natural language only)
         crm_create_match = self._match_crm_create(clean_text)
         if crm_create_match:
             return await self._prepare_crm_create(context, chat_id, crm_create_match)
@@ -1087,10 +1091,6 @@ class GatewayAgentDispatcher:
     # =========================================================================
 
     def _match_crm_search(self, text: str) -> Optional[str]:
-        # /crm search <term>
-        m = re.match(r"^/crm\s+search\s*(.*)$", text, re.IGNORECASE)
-        if m:
-            return m.group(1).strip()
         lower = text.lower()
         phrases = ["tìm lead", "tìm cơ hội", "tra cứu crm", "danh sách lead", "cơ hội bán hàng"]
         for p in phrases:
@@ -1099,16 +1099,6 @@ class GatewayAgentDispatcher:
         return None
 
     def _match_crm_create(self, text: str) -> Optional[Dict[str, Any]]:
-        # /crm create <name> | [phone] | [email] | [expected_revenue]
-        m = re.match(r"^/crm\s+create\s+(.+)$", text, re.IGNORECASE)
-        if m:
-            parts = [p.strip() for p in m.group(1).split("|")]
-            name = parts[0]
-            phone = parts[1] if len(parts) > 1 else ""
-            email = parts[2] if len(parts) > 2 else ""
-            rev = float(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0.0
-            return {"name": name, "phone": phone, "email_from": email, "expected_revenue": rev}
-
         lower = text.lower()
         if lower.startswith("tạo lead ") or lower.startswith("thêm cơ hội "):
             rem = text.split(" ", 2)[2].strip()
@@ -1116,14 +1106,6 @@ class GatewayAgentDispatcher:
         return None
 
     def _match_crm_update(self, text: str) -> Optional[Dict[str, Any]]:
-        # /crm update <lead_id> | [stage_id] | [expected_revenue]
-        m = re.match(r"^/crm\s+update\s+(\d+)\s+(.+)$", text, re.IGNORECASE)
-        if m:
-            lead_id = int(m.group(1))
-            parts = [p.strip() for p in m.group(2).split("|")]
-            stage_id = int(parts[0]) if parts[0].isdigit() else None
-            rev = float(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
-            return {"lead_id": lead_id, "stage_id": stage_id, "expected_revenue": rev}
         return None
 
     async def _handle_crm_search(self, context: GatewayUserContext, term: str) -> List[str]:

@@ -232,7 +232,7 @@ API khởi động thành công không chứng minh Odoo/Google đã kết nối
 | `/task done task_12345678` | Preview hoàn thành công việc |
 | `/calendar list` | Lịch sắp tới |
 | `/email list` | Gmail chưa đọc |
-| `/crm search khách hàng` | Tra cứu lead |
+| `Cho tôi xem các cơ hội đang theo đuổi` | Tra cứu cơ hội CRM bằng hội thoại tự nhiên (lệnh `/crm` cũ đã ngừng hỗ trợ) |
 | `/confirm <mã>` hoặc `/cancel <mã>` | Thực thi hoặc hủy yêu cầu đang chờ |
 
 Ví dụ cú pháp đầy đủ để tạo preview, dùng dữ liệu thử nghiệm:
@@ -241,7 +241,12 @@ Ví dụ cú pháp đầy đủ để tạo preview, dùng dữ liệu thử ngh
 /task create Báo cáo tuần | 2026-11-01T17:00:00+07:00 | high
 /calendar create Họp nhóm | 2026-11-01T09:00:00+07:00 | 2026-11-01T10:00:00+07:00
 /email send colleague@example.com | Tiêu đề thử nghiệm | Nội dung thử nghiệm
-/crm create Cơ hội thử nghiệm | 0900000000 | customer@example.com | 1000000
+```
+
+Ví dụ tạo cơ hội CRM bằng tiếng Việt tự nhiên:
+
+```text
+Tạo cơ hội cho Ban Bắc Giang, liên hệ anh Trường, 120 triệu, ưu tiên 3 sao
 ```
 
 ID và mã xác nhận phải lấy từ phản hồi thật. Kiểm tra preview trước khi xác nhận; không tự gửi lại thao tác ghi khi kết quả trước đó chưa xác định.
@@ -309,12 +314,12 @@ Người dùng thực hiện 5 bước kiểm thử thực tế trên bot Telegr
    - Hoàn tất đăng nhập Odoo và liên kết Telegram/Google tại portal Gateway ([http://localhost:8080](http://localhost:8080)).
    - Đảm bảo tài khoản Google đã cấp đủ quyền Calendar và Gmail.
 2. **Kiểm tra hồ sơ, quyền, lịch, Gmail và CRM:**
-   - Trên bot Telegram, gửi các tin nhắn kiểm tra: `Tôi là ai?`, `Kiểm tra kết nối`, `/calendar list`, `/email list`, `/crm search <từ khóa>`.
+   - Trên bot Telegram, gửi các tin nhắn kiểm tra: `Tôi là ai?`, `Kiểm tra kết nối`, `/calendar list`, `/email list`, `Cho tôi xem các cơ hội đang theo đuổi`.
    - Xác nhận bot hiển thị chính xác tên nhân viên, phòng ban, chức vụ từ Odoo, danh sách sự kiện lịch thật và số lượng email chưa đọc.
 3. **Tạo/sửa dữ liệu thử nghiệm (Task cá nhân, Lịch, CRM):**
    - Thử tạo task cá nhân: `/task create [TEST] Việc cần làm hôm nay | 2026-11-05T18:00:00+07:00 | medium`.
    - Thử tạo sự kiện lịch: `/calendar create [TEST] Họp nội bộ | 2026-11-05T14:00:00+07:00 | 2026-11-05T15:00:00+07:00`.
-   - Thử tạo cơ hội CRM: `/crm create [TEST] Khách hàng ABC | 0912345678 | testabc@example.com | 10000000`.
+   - Thử tạo cơ hội CRM bằng hội thoại tự nhiên: `Tạo cơ hội [TEST] Khách hàng ABC, 10 triệu`.
    - Đọc kỹ tin nhắn preview do bot trả về, kiểm tra thông tin và mã xác nhận. Sau đó gửi `/confirm <mã>` và kiểm tra dữ liệu đã tạo thành công trên Google Calendar / Odoo CRM.
 4. **Gửi một email thử nghiệm:**
    - Gửi lệnh: `/email send <email-nhận-thử-nghiệm> | [TEST] Email chào mừng | Đây là nội dung thử nghiệm gửi qua bot.`
@@ -326,7 +331,7 @@ Người dùng thực hiện 5 bước kiểm thử thực tế trên bot Telegr
 
 ## Giới hạn còn lại và lưu ý vận hành
 
-- Phân tích yêu cầu hội thoại tự do phức tạp phụ thuộc vào mô hình LLM (Gemini API). Khi không có API key, các lệnh slash command xác định (`/today`, `/task`, `/calendar`, `/email`, `/crm`, `/confirm`) vẫn hoạt động bình thường.
+- Phân tích yêu cầu hội thoại tự do phức tạp phụ thuộc vào mô hình LLM (Gemini/A6API/Groq). Với CRM, lệnh `/crm` cũ đã ngừng hỗ trợ; chỉ dùng hội thoại tiếng Việt tự nhiên. Các lệnh slash command khác (`/today`, `/task`, `/calendar`, `/email`, `/confirm`) vẫn hoạt động bình thường.
 - Không tự ý thực thi lại hoặc hướng dẫn người dùng gửi lại ngay các thao tác đang có trạng thái `unknown_result` hoặc `in_progress` để tránh phát sinh tác vụ trùng lặp trên các dịch vụ bên ngoài.
 
 ## Tài liệu bổ sung

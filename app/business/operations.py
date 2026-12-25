@@ -28,7 +28,7 @@ from app.services.conversation_history_store import conversation_history_store a
 OPS = {
     'contacts': 'create update archive restore delete', 'products': 'create update archive restore',
     'crm': 'create update assign stage won lost reopen archive restore delete convert',
-    'sales': 'create update copy confirm cancel draft lock unlock delete send export request_approval grant_approval reject_approval message note activity meeting',
+    'sales': 'create rental_create update copy confirm cancel draft lock unlock delete send export request_approval grant_approval reject_approval message note activity meeting',
     'purchases': 'create update copy confirm approve reject cancel draft delete send',
     'stock': 'create update confirm reserve unreserve validate cancel return inventory backorder lot_create',
     'activities': 'create update done', 'notes': 'create',
@@ -215,6 +215,19 @@ def register(registry, tool_type):
             'action': {'enum': ['submit', 'approve', 'reject']},
             'token': {'type': 'string'},
         }))
+        definitions.append(('business.crm_flow', 'read', 'Hội thoại tự nhiên tra cứu, xem chi tiết, tạo, sửa, Đạt/Mất, lưu trữ, hoạt động và ghi chú CRM trên Odoo.', {
+            'text': {'type': 'string'},
+        }))
+        definitions.append(('business.crm_button', 'read', 'Xử lý nút bấm Báo giá mới, Cho thuê mới, Đạt, Mất trên phiếu chi tiết CRM.', {
+            'action': {'enum': ['quote', 'rental', 'won', 'lost']},
+            'token': {'type': 'string'},
+        }))
+        definitions.append(('business.crm_edit', 'read', 'Xử lý nút Chỉnh sửa trên bản xem trước CRM để giữ nháp và sửa trường.', {
+            'confirmation_id': {'type': 'string'},
+        }))
+        definitions.append(('business.rental_flow', 'read', 'Thu thập và xem trước báo giá cho thuê (sale_renting) gắn với cơ hội CRM.', {
+            'text': {'type': 'string'},
+        }))
         definitions.append(('business.stock_flow', 'read', 'Chuẩn bị thao tác vòng đời phiếu giao hàng / nhập kho / chuyển kho đúng mã phiếu Odoo (xác nhận, giữ hàng, bỏ giữ hàng, hoàn tất giao/nhận, trả hàng, hủy).', {
             'picking_name': {'type': 'string'},
             'action': {'enum': ['confirm', 'reserve', 'unreserve', 'validate', 'return', 'cancel']},
@@ -272,10 +285,23 @@ def format_result(data):
     if result.get('continuation_token'):
         output.append('Bước tiếp theo: chuẩn bị business.stock.backorder với options.continuation_token=' + result['continuation_token'])
     record = result.get('record') or {}
-    labels = {'id': 'ID', 'name': 'Chứng từ', 'state': 'Trạng thái', 'active': 'Hoạt động', 'partner_id': 'Đối tác', 'user_id': 'Phụ trách', 'amount_untaxed': 'Trước thuế', 'amount_tax': 'Thuế', 'amount_total': 'Tổng', 'currency_id': 'Tiền tệ', 'url': 'Odoo'}
+    labels = {
+        'id': 'ID', 'name': 'Chứng từ', 'state': 'Trạng thái', 'active': 'Hoạt động',
+        'partner_id': 'Đối tác', 'opportunity_id': 'Cơ hội nguồn', 'is_rental_order': 'Loại đơn',
+        'rental_start_date': 'Bắt đầu thuê (UTC)', 'rental_return_date': 'Trả thuê (UTC)',
+        'duration_days': 'Thời gian thuê', 'user_id': 'Phụ trách',
+        'amount_untaxed': 'Trước thuế', 'amount_tax': 'Thuế', 'amount_total': 'Tổng',
+        'currency_id': 'Tiền tệ', 'url': 'Odoo',
+    }
     for key, label in labels.items():
         if key in record:
             value = record[key]
+            if key == 'is_rental_order':
+                if not value:
+                    continue
+                value = 'Báo giá cho thuê'
+            if key == 'duration_days' and value is not None:
+                value = f'{value} ngày'
             if key == 'state' and str(result.get('action', '')).startswith('business.sales.'):
                 value = {'draft': 'Báo giá nháp', 'sent': 'Báo giá đã gửi; chờ khách chấp thuận',
                          'sale': 'Đơn bán đã xác nhận', 'cancel': 'Đã hủy'}.get(value, value)

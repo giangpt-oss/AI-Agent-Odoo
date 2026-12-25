@@ -105,14 +105,26 @@ class ConfirmationHandler:
                 )
                 return ["⚠️ Bản xem trước không còn hợp lệ do thiếu phiên bản bản thảo. Vui lòng tạo bản xem trước mới."]
 
-            sess = self.conversation_history_store.get_session(
-                tenant=context.tenant,
-                user_id=context.user_id,
-                chat_id=chat_id,
-                binding_id=binding_id,
-                database=context.database,
-            )
-            act_dr = sess.get("active_draft") if sess else None
+            if str(conf_data["draft_id"]).startswith("crm_"):
+                from app.business.crm_collector import load_crm_state
+                cstate = load_crm_state(context)
+                act_dr = cstate.get("create_draft") if isinstance(cstate, dict) else None
+                if cstate.get("pending_switch"):
+                    self.confirmation_service.mark_failed(
+                        conf_id,
+                        "Đang chờ chọn cách xử lý chuyển nháp CRM; không thể tạo bản cũ.",
+                        execution_token=exec_token,
+                    )
+                    return ["⚠️ Bạn đang chọn cách xử lý chuyển nháp CRM. Vui lòng chọn một trong 3 phương án trước khi tạo."]
+            else:
+                sess = self.conversation_history_store.get_session(
+                    tenant=context.tenant,
+                    user_id=context.user_id,
+                    chat_id=chat_id,
+                    binding_id=binding_id,
+                    database=context.database,
+                )
+                act_dr = sess.get("active_draft") if sess else None
 
             # 1. Draft bị xóa, hết TTL hoặc không tồn tại
             if not act_dr:
@@ -272,7 +284,9 @@ class ConfirmationHandler:
             return ["⚠️ Phiên xử lý thao tác đã hết hạn hoặc không còn hiệu lực. Vui lòng thử lại."]
 
         from app.business.operations import CHATTER_ACTIONS, PURCHASE_FLOW_ACTIONS, QUOTE_FLOW_ACTIONS, STOCK_FLOW_ACTIONS
-        call_timeout = max(1.0, min(50.0 if norm_action in QUOTE_FLOW_ACTIONS | CHATTER_ACTIONS | PURCHASE_FLOW_ACTIONS | STOCK_FLOW_ACTIONS else 14.0, remaining_time - 1.0))
+        slow_actions = QUOTE_FLOW_ACTIONS | CHATTER_ACTIONS | PURCHASE_FLOW_ACTIONS | STOCK_FLOW_ACTIONS
+        is_slow = norm_action in slow_actions or norm_action.startswith(("business.crm.", "business.activities.", "business.notes.")) or norm_action == "business.sales.rental_create"
+        call_timeout = max(1.0, min(50.0 if is_slow else 14.0, remaining_time - 1.0))
 
         exec_arguments = arguments
         if norm_action == "sales.quotation.create":
@@ -300,6 +314,18 @@ class ConfirmationHandler:
                     from app.business.operations import format_result
                     from app.business.workflow import remember
                     remember(context, "business_action_result", gw_res)
+                    _prior_draft = None
+                    try:
+                        _psess = self.conversation_history_store.get_session(
+                            tenant=context.tenant,
+                            user_id=context.user_id,
+                            chat_id=chat_id,
+                            binding_id=binding_id,
+                            database=context.database,
+                        )
+                        _prior_draft = (_psess or {}).get("active_draft")
+                    except Exception:
+                        _prior_draft = None
                     try:
                         self.conversation_history_store.clear_active_draft(
                             tenant=context.tenant,
@@ -310,10 +336,87 @@ class ConfirmationHandler:
                         )
                     except Exception:
                         pass
-                    return format_result(gw_res)
+                    # For CRM mutations returning Odoo readback detail_card, auto-send the full ALEXANDAVE card + buttons ONCE!
+                    if norm_action.startswith("business.crm.") and isinstance(result, dict):
+                        rec = result.get("record") if isinstance(result.get("record"), dict) else {}
+                        card = rec.get("detail_card") if isinstance(rec.get("detail_card"), dict) else None
+                        card_err = rec.get("detail_card_error")
+                        if card_err and not card:
+                            return [
+                                f"✅ Đã lưu CRM (ID #{rec.get('id')}) nhưng chưa tải đầy đủ phiếu chi tiết từ Odoo: {card_err}. "
+                                f"Không tạo lại; bạn có thể nhắn “xem ID {rec.get('id')}” để tải lại."
+                            ]
+                        if card:
+                            import time as _t
+                            from app.business.crm_collector import build_detail_messages, load_crm_state, save_crm_state
+                            cstate = load_crm_state(context)
+                            pending_stage = cstate.pop("pending_stage_after_update", None) if norm_action == "business.crm.update" else None
+                            if norm_action == "business.crm.create":
+                                cstate.pop("create_draft", None)
+                                cstate.pop("pending_partner_pick", None)
+                                cstate.pop("pending_switch", None)
+                            cstate["active_lead"] = card
+                            cstate["active"] = True
+                            # Issue 19: Use permission-checked available_actions & restricted_fields from Gateway!
+                            avail = rec.get("detail_available_actions") or result.get("available_actions") or {}
+                            restricted = rec.get("detail_restricted_fields")
+                            msgs, tokens = build_detail_messages(card, restricted_fields=restricted, available_actions=avail)
+                            cstate["card_buttons"] = {
+                                tok: {"action": act, "lead_id": card["id"], "write_date": card.get("write_date"), "at": _t.time()}
+                                for tok, act in tokens.items()
+                            }
+                            save_crm_state(context, cstate)
+                            # Issue 17: ONLY trigger step-2 stage change when bound to this EXACT step-1 confirmation!
+                            if (
+                                pending_stage
+                                and pending_stage.get("lead_id") == card.get("id")
+                                and pending_stage.get("step1_conf_id") == conf_id
+                            ):
+                                stage_obj = pending_stage.get("stage") or {}
+                                from app.business.crm_collector import prepare_crm_action
+                                ok_s, res_s = await prepare_crm_action(
+                                    context, "business.crm.stage",
+                                    {"target_id": card["id"], "values": {"stage_id": stage_obj.get("id")}},
+                                    button_labels=("Xác nhận", "Hủy"),
+                                )
+                                return msgs + [f"Bước 2 — chuyển sang giai đoạn “{stage_obj.get('name')}”:", res_s]
+                            return msgs
+                    out_msgs = format_result(gw_res)
+                    if norm_action == "business.sales.rental_create":
+                        _rec = result.get("record") if isinstance(result, dict) and isinstance(result.get("record"), dict) else {}
+                        _has_opp = bool(_rec.get("opportunity_id") or ((_prior_draft or {}).get("draft_type") == "rental_quotation" and (_prior_draft or {}).get("opportunity_id")))
+                        if _has_opp:
+                            from app.services.confirmation_service import OptionButtonsMessage
+                            out_msgs = list(out_msgs) + [OptionButtonsMessage("Bạn có muốn quay lại cơ hội CRM liên kết không?", ["Quay lại cơ hội"])]
+                    return out_msgs
                 if norm_action == "sales.quotation.create":
                     from app.business.quote_status import result_message
-                    return [result_message(result)]
+                    out_msgs = [result_message(result)]
+                    try:
+                        _q_sess_done = self.conversation_history_store.get_session(
+                            tenant=context.tenant,
+                            user_id=context.user_id,
+                            chat_id=chat_id,
+                            binding_id=binding_id,
+                            database=context.database,
+                        )
+                        _q_draft_done = (_q_sess_done or {}).get("active_draft") or {}
+                        _q_hints_done = _q_draft_done.get("quotation_hints") or {}
+                        if _q_draft_done.get("draft_id") == conf_data.get("draft_id") and _q_hints_done.get("source") == "crm_button":
+                            try:
+                                _q_hints_done["crm_return_ready"] = True
+                                _q_draft_done["quotation_hints"] = _q_hints_done
+                                self.conversation_history_store.set_active_draft(
+                                    context.tenant, context.user_id, chat_id, binding_id,
+                                    _q_draft_done, database=context.database,
+                                )
+                            except Exception:
+                                pass
+                            from app.services.confirmation_service import OptionButtonsMessage
+                            out_msgs.append(OptionButtonsMessage("Bạn có muốn quay lại cơ hội CRM liên kết không?", ["Quay lại cơ hội"]))
+                    except Exception:
+                        pass
+                    return out_msgs
                 if norm_action.startswith("workspace."):
                     from app.workspace.agent import format_result
                     ws_method = arguments.get("method") if isinstance(arguments, dict) else None
@@ -430,6 +533,25 @@ class ConfirmationHandler:
             telegram_binding_id=binding_id,
             telegram_user_id=telegram_user_id,
         )
+        if success:
+            try:
+                from app.business.crm_collector import load_crm_state, save_crm_state
+                cstate = load_crm_state(context)
+                changed = False
+                conf_row = self.confirmation_service.get_confirmation(conf_id)
+                did = (conf_row or {}).get("draft_id")
+                if did and (cstate.get("create_draft") or {}).get("draft_id") == did:
+                    cstate.pop("create_draft", None)
+                    cstate.pop("pending_partner_pick", None)
+                    cstate.pop("pending_switch", None)
+                    changed = True
+                if (cstate.get("pending_stage_after_update") or {}).get("step1_conf_id") == conf_id:
+                    cstate.pop("pending_stage_after_update", None)
+                    changed = True
+                if changed:
+                    save_crm_state(context, cstate)
+            except Exception:
+                pass
         return [msg if success else f"⚠️ {msg}"]
 
     async def _handle_status(

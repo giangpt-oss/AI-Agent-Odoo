@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 class ConfirmationPreview(str):
-    def __new__(cls, text: str, confirmation_id: str, button_labels: tuple[str, str] | None = None):
+    def __new__(cls, text: str, confirmation_id: str, button_labels: tuple[str, ...] | None = None):
         preview = super().__new__(cls, text)
         preview.confirmation_id = confirmation_id
         preview.button_labels = button_labels

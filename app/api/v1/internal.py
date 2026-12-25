@@ -700,9 +700,12 @@ async def handle_telegram_turn(
             classification_started = time.perf_counter()
             last_llm_metrics.set(None)
             if session_ctx.get("_decision"):
-                from app.domain.intent_schema import IntentAnalysisResult
+                from app.domain.intent_schema import IntentAnalysisResult, IntentType
                 command, cid = session_ctx["_decision"]
-                intent_res = IntentAnalysisResult(intent_type=f"action_{command}", confirmation_id=cid)
+                if command == "edit":
+                    intent_res = IntentAnalysisResult(intent_type=IntentType.READ, tool_name="business.crm_edit", parameters={"confirmation_id": cid})
+                else:
+                    intent_res = IntentAnalysisResult(intent_type=f"action_{command}", confirmation_id=cid)
             else:
                 intent_res = restricted or await natural_pipeline.analyze_input(clean_text, context, session_ctx)
             classification_ms = (time.perf_counter() - classification_started) * 1000

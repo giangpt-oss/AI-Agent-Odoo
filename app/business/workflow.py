@@ -210,6 +210,8 @@ async def edit_quote(params: dict, context) -> list[str]:
     if current and current.get("draft_type") != "quotation" and action != "start":
         return ["Chưa có nháp báo giá. Bạn muốn lập báo giá cho khách hàng nào?"]
     if action == "cancel":
+        crm_origin = False
+        crm_opp_id = None
         if current and current.get("draft_type") == "quotation":
             pending = confirmation_service.list_pending_confirmations(
                 user_id=context.user_id,
@@ -219,10 +221,18 @@ async def edit_quote(params: dict, context) -> list[str]:
             )
             if any(p.get("draft_id") == current.get("draft_id") for p in pending):
                 return ["Báo giá đang có bản xem trước chờ xác nhận. Vui lòng bấm nút Huỷ tạo báo giá trực tiếp trên bản xem trước để hủy yêu cầu."]
+            _hints = current.get("quotation_hints") or {}
+            if _hints.get("source") == "crm_button":
+                crm_origin = True
+                crm_opp_id = _hints.get("opportunity_id")
             confirmation_service.cancel_pending_draft_confirmations(user_id=context.user_id,
                 chat_id=context.chat_id, telegram_binding_id=context.telegram_binding_id or "default", draft_id=current["draft_id"])
             store.clear_active_draft(context.tenant, context.user_id, context.chat_id,
                                       context.telegram_binding_id, database=context.database)
+        if crm_origin:
+            from app.business.crm_collector import return_to_crm_opportunity
+            card_msgs, _ = await return_to_crm_opportunity(context, opportunity_id=crm_opp_id)
+            return ["Đã hủy nháp báo giá và quay lại cơ hội CRM."] + card_msgs
         return ["Đã hủy nháp báo giá cục bộ."]
     if action not in ("start", "update", "add_line", "remove_line"):
         return ["Thao tác nháp không hợp lệ."]

@@ -325,6 +325,60 @@ class ReadHandler:
                 return ["⚠️ Không thể đưa yêu cầu tìm tài liệu vào hàng đợi. Vui lòng thử lại."]
             return await answer_from_drive(query, context)
 
+        if tool_name == "business.crm_flow":
+            from app.business.crm_collector import handle_crm_turn, load_crm_state, save_crm_state
+            from app.business.crm_local import parse_crm_intent
+            _crm_text = str(params.get("text") or "")
+            _parsed_crm = parse_crm_intent(_crm_text, has_active_crm=True)
+            if _parsed_crm and _parsed_crm.get("intent") == "return_to_opportunity":
+                try:
+                    _sess = self.conversation_history_store.get_session(
+                        context.tenant, context.user_id, context.chat_id,
+                        context.telegram_binding_id, database=context.database,
+                    ) or {}
+                    _ad = _sess.get("active_draft") or {}
+                    if (_ad.get("quotation_hints") or {}).get("crm_return_ready"):
+                        self.conversation_history_store.clear_active_draft(
+                            context.tenant, context.user_id, context.chat_id,
+                            context.telegram_binding_id, database=context.database,
+                        )
+                except Exception:
+                    pass
+            state = load_crm_state(context)
+            msgs, new_state = await handle_crm_turn(_crm_text, context, state)
+            save_crm_state(context, new_state)
+            return msgs
+        if tool_name == "business.rental_flow":
+            from app.business.rental_collector import handle_rental_turn
+            sess = self.conversation_history_store.get_session(
+                context.tenant, context.user_id, context.chat_id,
+                context.telegram_binding_id, database=context.database,
+            ) or {}
+            rdraft = sess.get("active_draft") or {}
+            msgs, new_draft = await handle_rental_turn(str(params.get("text") or ""), context, rdraft)
+            if new_draft is None:
+                self.conversation_history_store.clear_active_draft(
+                    context.tenant, context.user_id, context.chat_id,
+                    context.telegram_binding_id, database=context.database,
+                )
+            else:
+                self.conversation_history_store.set_active_draft(
+                    context.tenant, context.user_id, context.chat_id,
+                    context.telegram_binding_id, new_draft, database=context.database,
+                )
+            return msgs
+        if tool_name == "business.crm_edit":
+            from app.business.crm_collector import handle_crm_edit_button, load_crm_state, save_crm_state
+            state = load_crm_state(context)
+            msgs, new_state = await handle_crm_edit_button(str(params.get("confirmation_id") or ""), context, state)
+            save_crm_state(context, new_state)
+            return msgs
+        if tool_name == "business.crm_button":
+            from app.business.crm_collector import handle_crm_button, load_crm_state, save_crm_state
+            state = load_crm_state(context)
+            msgs, new_state = await handle_crm_button(str(params.get("action") or ""), str(params.get("token") or ""), context, state)
+            save_crm_state(context, new_state)
+            return msgs
         if tool_name and tool_name.startswith("business."):
             from app.business.operations import read as operation_read
             return await operation_read(tool_name, params, context)

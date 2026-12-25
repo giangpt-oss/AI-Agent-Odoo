@@ -115,6 +115,24 @@ class NaturalPipeline:
         from app.services.request_constraints import constrained_intent
         if restricted := constrained_intent(clean_text, session_context):
             return restricted
+        if m_crm_edit := re.fullmatch(r"/edit\s+((?:c|conf)_[a-zA-Z0-9_-]+)", clean_text, re.I):
+            return IntentAnalysisResult(
+                intent_type=IntentType.READ,
+                tool_name="business.crm_edit",
+                parameters={"confirmation_id": m_crm_edit[1]},
+            )
+        if m_crm_btn := re.fullmatch(r"/(crm_quote|crm_rental|crm_won|crm_lost)\s+([0-9a-f]{24})", clean_text, re.I):
+            crm_btn_map = {
+                "crm_quote": "quote",
+                "crm_rental": "rental",
+                "crm_won": "won",
+                "crm_lost": "lost",
+            }
+            return IntentAnalysisResult(
+                intent_type=IntentType.READ,
+                tool_name="business.crm_button",
+                parameters={"action": crm_btn_map[m_crm_btn[1].lower()], "token": m_crm_btn[2]},
+            )
         if m_po_btn := re.fullmatch(r"/(purchase_edit|purchase_approve|purchase_grant|purchase_feedback|purchase_reject)\s+([0-9a-f]{24})", clean_text, re.I):
             btn_map = {
                 "purchase_edit": "edit",
@@ -272,6 +290,26 @@ class NaturalPipeline:
                 return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.purchase_flow', parameters=purchase)
             if purchase := interpret_purchase_create(clean_text, context.timezone):
                 return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.purchase_create', parameters=purchase)
+            # Route active rental_quotation drafts directly to deterministic rental collector
+            if active.get('draft_type') == 'rental_quotation':
+                return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.rental_flow', parameters={'text': clean_text})
+            # Explicit return to linked CRM opportunity (e.g. [Quay lại cơ hội] button)
+            if re.fullmatch(r'(?:quay\s+lại|quay\s+lai|mở\s+lại|mo\s+lai)\s+(?:cơ\s+hội|co\s+hoi)(?:\s+crm)?', lower):
+                return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.crm_flow', parameters={'text': clean_text})
+            # Route natural CRM turns without stealing quotation/purchase/stock drafts
+            if not active:
+                from app.business.crm_local import parse_crm_intent
+                crm_state = (recent_last_read or {}).get('crm_state') if isinstance(recent_last_read, dict) else None
+                has_active_crm = bool(isinstance(crm_state, dict) and (crm_state.get('active') or crm_state.get('last_list') or crm_state.get('active_lead') or crm_state.get('create_draft') or crm_state.get('pending_lost')))
+                if (
+                    has_active_crm
+                    and (crm_state.get('pending_lost') or crm_state.get('create_draft'))
+                    and not _is_cross_domain_for_draft(lower, 'crm')
+                    and not re.search(r'\b(?:báo giá|bao gia|đơn mua|don mua|rfq|phiếu kho|phieu kho|nhập kho|xuất kho)\b', lower)
+                ):
+                    return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.crm_flow', parameters={'text': clean_text})
+                if parse_crm_intent(clean_text, today=_quote_today(context), has_active_crm=has_active_crm):
+                    return IntentAnalysisResult(intent_type=IntentType.READ, tool_name='business.crm_flow', parameters={'text': clean_text})
             from app.business.slot_extractor import extract_draft_slots, try_pair_pending_product
 
             stock_draft = str(active.get('business_action', '')).startswith('business.stock.')
@@ -853,25 +891,10 @@ class NaturalPipeline:
                     )
 
             if base_cmd == "/crm":
-                sub_cmd = tokens[1].lower() if len(tokens) > 1 else "search"
-                if sub_cmd == "search":
-                    query = tokens[2].strip() if len(tokens) > 2 else ""
-                    return IntentAnalysisResult(
-                        intent_type=IntentType.READ,
-                        tool_name="crm.leads.search",
-                        parameters={"query": query},
-                    )
-                if sub_cmd == "create" and len(tokens) > 2:
-                    parts = [p.strip() for p in tokens[2].split("|")]
-                    return IntentAnalysisResult(
-                        intent_type=IntentType.PREPARE_WRITE,
-                        tool_name="crm.leads.create",
-                        parameters={
-                            "name": parts[0],
-                            "phone": parts[1] if len(parts) > 1 else None,
-                            "email": parts[2] if len(parts) > 2 else None,
-                        },
-                    )
+                return IntentAnalysisResult(
+                    intent_type=IntentType.REPLY,
+                    reply_text="Lệnh cũ /crm đã ngừng hỗ trợ. Bạn có thể nhắn tự nhiên, ví dụ: “Cho tôi xem các cơ hội đang theo đuổi”.",
+                )
 
             if base_cmd == "/confirm":
                 cid = tokens[1].strip() if len(tokens) > 1 else ""
