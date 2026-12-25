@@ -35,7 +35,10 @@ class Settings(BaseSettings):
     GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
     SAMBANOVA_API_KEY: str | None = None
     SAMBANOVA_BASE_URL: str = "https://api.sambanova.ai/v1"
-    DEFAULT_LLM_PROVIDER: Literal["gemini", "openai", "groq", "sambanova"] = "gemini"
+    A6API_API_KEY: str | None = None
+    A6API_BASE_URL: str = "https://api.a6api.com/v1"
+    A6API_MODEL: str = "gpt-6.2-sol"
+    DEFAULT_LLM_PROVIDER: Literal["gemini", "openai", "groq", "sambanova", "a6api"] = "gemini"
     DEFAULT_LLM_MODEL: str = "gemini-3.5-flash-lite"
     RAG_TOP_K_DENSE: int = 20
     RAG_TOP_K_SPARSE: int = 20
